@@ -4,7 +4,7 @@ import Link from "next/link";
 export const metadata: Metadata = {
   title: "About SwishIt",
   description:
-    "What SwishIt is, who it is for, and how the basketball minigames work.",
+    "SwishIt is four free basketball minigames—Undefeated, Detective, Superstar Studio, and Court Call—built for fans who want quick browser play.",
   alternates: {
     canonical: "/about",
   },
@@ -26,19 +26,20 @@ export default function AboutPage() {
 
       <div className="mt-6 space-y-5 text-sm leading-relaxed text-[var(--muted)]">
         <p>
-          SwishIt is an independent site of free basketball minigames. It is
-          built for fans who want a quick daily puzzle, a fantasy-style lineup
-          challenge, or a custom player-building lab—without downloads or
-          accounts.
+          SwishIt is an independent site with four free basketball
+          minigames—Undefeated, Detective, Superstar Studio, and Court Call. It
+          is built for fans who want a quick daily puzzle, a fantasy-style
+          lineup challenge, a custom player-building lab, or blacktop arcade
+          play—without downloads or accounts.
         </p>
         <p>
-          The project focuses on original game design and clear rules. Each
-          minigame has its own screen, scoring logic, and how-to guide so you
-          can jump in and understand what you are doing.
+          The project focuses on original game design and clear rules. Each of
+          the four minigames has its own screen, scoring logic, and how-to guide
+          so you can jump in and understand what you are doing.
         </p>
 
         <h2 className="pt-2 font-[family-name:var(--font-display)] text-3xl tracking-wide text-[var(--ink)]">
-          The games
+          The four games
         </h2>
         <p>
           <span className="font-bold text-[var(--ink)]">Undefeated</span> asks

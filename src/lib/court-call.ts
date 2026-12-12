@@ -75,8 +75,9 @@ export const COURT_CALL_STEPS = [
   "Pick your team and the opponent with search or the year/team arrows — or tip off a random matchup.",
   "Lock one player before tip-off — you control that player the whole game (no mid-game switches).",
   "Move with the left joystick on phone, or WASD / arrow keys on desktop — directions follow the screen (up = up the court, right = toward your hoop).",
-  "Desktop: Space shoot, K pass, F block, G steal, H rebound. Mobile pad: Shoot, Pass, Block, Steal, Board. You dribble automatically — rebounds only grab on H / Board when you're next to a loose ball.",
+  "Desktop: Space shoot (also inbound / receive on baseline), K pass, F block, G steal, H rebound. Mobile pad: Shoot, Pass, Block, Steal, Board. You dribble automatically — rebounds only grab on H / Board when you're next to a loose ball.",
   "Shooting uses a timing meter — green is money, yellow is okay, red is off. It speeds up when you're guarded or far from the rim, and freezes briefly after you release.",
+  "Every player has shooting, finishing, speed, and defense ratings from their real stats — jumpers favor shooters, paint finishes favor bigs, and faster guards outrun slow centers.",
   "Difficulty (Easy / Normal / Hard) sits under the court with the mobile controls.",
   "Four 1-minute quarters. A 24-second shot clock runs each possession — highest score at the end wins.",
 ];
@@ -232,20 +233,111 @@ export function filterRosters(pool: RosterOption[], query: string): RosterOption
   });
 }
 
-export function offenseRating(p: LineupPlayer): number {
-  return Math.min(
-    99,
-    Math.round(42 + p.ppg * 2.1 + p.apg * 1.2 + (p.fgPct ?? 0.45) * 18 + (p.mvp ? 8 : 0)),
-  );
+function clampRating(n: number): number {
+  return Math.max(40, Math.min(99, Math.round(n)));
+}
+
+function isGuard(p: LineupPlayer): boolean {
+  return p.positions.includes("PG") || p.positions.includes("SG");
+}
+
+function isWing(p: LineupPlayer): boolean {
+  return p.positions.includes("SF") || p.positions.includes("SG");
+}
+
+function isBig(p: LineupPlayer): boolean {
+  return p.positions.includes("PF") || p.positions.includes("C");
+}
+
+/** Perimeter / jump-shot skill — guards high, paint beasts lower. */
+export function shootingRating(p: LineupPlayer): number {
+  const fg = p.fgPct != null && p.fgPct > 0 ? p.fgPct : 0.44;
+  let raw =
+    42 +
+    p.ppg * 1.55 +
+    p.apg * 0.9 +
+    fg * 28 +
+    (p.mvp ? 5 : 0) +
+    (p.allStar ? 2 : 0);
+
+  if (isGuard(p)) {
+    raw += 8 + Math.min(10, p.ppg * 0.25);
+    if (p.ppg >= 22 && fg >= 0.43) raw += 6;
+    if (p.ppg >= 25) raw += 4;
+  } else if (isWing(p) && !isBig(p)) {
+    raw += 4;
+  } else if (isBig(p)) {
+    // High FG% bigs are finishers, not jump shooters.
+    raw = raw * 0.52 + 28;
+    if (p.positions.includes("C")) raw -= 6;
+    if (p.ppg >= 20 && fg < 0.52) raw += 4; // skilled big scorers
+  }
+
+  return clampRating(raw);
+}
+
+/** At-rim / paint finishing — centers and slashers excel. */
+export function finishingRating(p: LineupPlayer): number {
+  const fg = p.fgPct != null && p.fgPct > 0 ? p.fgPct : 0.45;
+  let raw =
+    46 +
+    p.ppg * 1.1 +
+    p.rpg * 1.35 +
+    fg * 38 +
+    (p.mvp ? 4 : 0);
+
+  if (isBig(p)) {
+    raw += 10;
+    if (p.positions.includes("C")) raw += 4;
+    if (fg >= 0.55) raw += 8;
+    if (fg >= 0.58) raw += 5;
+    if (p.rpg >= 10) raw += 3;
+  } else if (isGuard(p)) {
+    raw += p.ppg >= 20 ? 6 : 2;
+    if (fg >= 0.48) raw += 3;
+  } else {
+    raw += 5;
+  }
+
+  return clampRating(raw);
+}
+
+/** Lateral burst / sprint — Fox-type guards high, Shaq-type centers low. */
+export function speedRating(p: LineupPlayer): number {
+  let raw =
+    50 +
+    p.spg * 9 +
+    p.apg * 1.8 +
+    Math.min(12, p.ppg * 0.28) -
+    p.rpg * 0.55 -
+    p.bpg * 2.2;
+
+  if (p.positions.includes("PG")) raw += 14;
+  else if (p.positions.includes("SG")) raw += 10;
+  else if (p.positions.includes("SF")) raw += 6;
+  else if (p.positions.includes("PF")) raw -= 2;
+  else if (p.positions.includes("C")) raw -= 10;
+
+  if (p.spg >= 1.5) raw += 4;
+  if (p.spg >= 2.0) raw += 5;
+  if (p.apg >= 6 && isGuard(p)) raw += 3;
+  if (p.bpg >= 2.5) raw -= 4;
+  if (p.rpg >= 12) raw -= 3;
+
+  return clampRating(raw);
 }
 
 export function defenseRating(p: LineupPlayer): number {
-  return Math.min(
-    99,
-    Math.round(44 + p.spg * 12 + p.bpg * 14 + p.rpg * 1.4 + (p.dpoy ? 10 : 0)),
+  return clampRating(
+    44 + p.spg * 12 + p.bpg * 14 + p.rpg * 1.4 + (p.dpoy ? 10 : 0) + (p.allStar ? 1 : 0),
   );
 }
 
 export function passRating(p: LineupPlayer): number {
-  return Math.min(99, Math.round(48 + p.apg * 6.5 + p.spg * 2));
+  return clampRating(48 + p.apg * 6.5 + p.spg * 2);
+}
+
+/** @deprecated Prefer shootingRating / finishingRating. */
+export function offenseRating(p: LineupPlayer): number {
+  return clampRating((shootingRating(p) + finishingRating(p)) / 2);
 }

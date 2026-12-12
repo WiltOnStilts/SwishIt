@@ -28,7 +28,18 @@ const CAM_OUTSIDE = 16;
 /** Point on the court width the camera aims at. */
 const LOOK_AT_LANE = 25;
 /** Lower = zoomed out (more court on screen). */
-const FOV = 720;
+const FOV = 640;
+
+/** Phone / short viewports get a higher, wider camera so more floor fits. */
+function camFraming(screenW: number, screenH: number) {
+  const short = Math.min(screenW, screenH);
+  const mobile = short < 640 || screenH < 480;
+  if (!mobile) {
+    return { height: CAM_HEIGHT, outside: CAM_OUTSIDE, fov: FOV, yBias: 0.52 };
+  }
+  // Aggressive zoom-out on phones (portrait or landscape).
+  return { height: 78, outside: 26, fov: 420, yBias: 0.5 };
+}
 
 export function courtToWorld(
   laneX: number,
@@ -48,10 +59,11 @@ export function projectWorld(
   screenW: number,
   screenH: number,
 ): Projected | null {
+  const frame = camFraming(screenW, screenH);
   const eye: Vec3 = {
     x: cam.along,
-    y: CAM_HEIGHT,
-    z: -CAM_OUTSIDE,
+    y: frame.height,
+    z: -frame.outside,
   };
   const target: Vec3 = {
     x: cam.along,
@@ -91,10 +103,10 @@ export function projectWorld(
 
   if (cz < 3) return null;
 
-  const scale = FOV / cz;
+  const scale = frame.fov / cz;
   return {
     x: screenW * 0.5 + cx * scale,
-    y: screenH * 0.52 - cy * scale,
+    y: screenH * frame.yBias - cy * scale,
     scale,
     depth: cz,
   };

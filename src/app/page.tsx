@@ -1,5 +1,5 @@
 import HomeClient from "./home-client";
-import { SITE_URL } from "@/lib/site";
+import { SITE_DESCRIPTION, SITE_URL, SWISHIT_GAMES } from "@/lib/site";
 
 const homeJsonLd = {
   "@context": "https://schema.org",
@@ -9,50 +9,49 @@ const homeJsonLd = {
       "@id": `${SITE_URL}/#organization`,
       name: "SwishIt",
       url: SITE_URL,
-      logo: `${SITE_URL}/logo.png`,
-      description:
-        "Free basketball puzzles and drafting games you can play in the browser.",
+      logo: {
+        "@type": "ImageObject",
+        url: `${SITE_URL}/logo.png`,
+        width: 512,
+        height: 512,
+      },
+      image: `${SITE_URL}/logo.png`,
+      description: SITE_DESCRIPTION,
     },
     {
       "@type": "WebSite",
       "@id": `${SITE_URL}/#website`,
       name: "SwishIt",
+      alternateName: ["Swish It", "swishit.onrender.com"],
       url: SITE_URL,
-      description:
-        "Free mobile-first basketball minigames: Undefeated, Detective, Superstar Studio, and Court Call.",
+      description: SITE_DESCRIPTION,
       publisher: { "@id": `${SITE_URL}/#organization` },
       inLanguage: "en-US",
     },
     {
       "@type": "ItemList",
-      name: "SwishIt minigames",
-      itemListElement: [
-        {
-          "@type": "ListItem",
-          position: 1,
-          name: "Undefeated",
-          url: `${SITE_URL}/undefeated`,
+      "@id": `${SITE_URL}/#minigames`,
+      name: "SwishIt basketball minigames",
+      description:
+        "SwishIt publishes four free basketball minigames: Undefeated, Detective, Superstar Studio, and Court Call.",
+      numberOfItems: SWISHIT_GAMES.length,
+      itemListElement: SWISHIT_GAMES.map((game, index) => ({
+        "@type": "ListItem",
+        position: index + 1,
+        name: game.name,
+        url: `${SITE_URL}${game.path}`,
+        description: game.description,
+        item: {
+          "@type": "WebApplication",
+          name: game.name,
+          url: `${SITE_URL}${game.path}`,
+          description: game.description,
+          applicationCategory: "GameApplication",
+          operatingSystem: "Web browser",
+          isAccessibleForFree: true,
+          isPartOf: { "@id": `${SITE_URL}/#website` },
         },
-        {
-          "@type": "ListItem",
-          position: 2,
-          name: "Detective",
-          url: `${SITE_URL}/detective`,
-        },
-        {
-          "@type": "ListItem",
-          position: 3,
-          name: "Superstar Studio",
-          url: `${SITE_URL}/superstar-studio`,
-        },
-        {
-          "@type": "ListItem",
-          position: 4,
-          name: "Court Call",
-          url: `${SITE_URL}/court-call`,
-          description: "Blacktop 1v1 to 5v5 arcade basketball",
-        },
-      ],
+      })),
     },
   ],
 };

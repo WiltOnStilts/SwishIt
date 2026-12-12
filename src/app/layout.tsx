@@ -2,7 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { GoogleAnalytics } from "@next/third-parties/google";
 import { Bebas_Neue, Fraunces, Manrope } from "next/font/google";
 import { SiteFooter } from "@/components/site-footer";
-import { SITE_URL } from "@/lib/site";
+import { SITE_DESCRIPTION, SITE_URL } from "@/lib/site";
 import "./globals.css";
 
 const display = Bebas_Neue({
@@ -25,9 +25,9 @@ const cozy = Fraunces({
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
-  title: "SwishIt — Basketball Minigames",
-  description:
-    "Free mobile-first basketball minigames: Undefeated all-time drafts, Detective daily NBA Connections, Superstar Studio career builds, and Court Call blacktop 1v1–5v5.",
+  title: "SwishIt — Four Free Basketball Minigames",
+  applicationName: "SwishIt",
+  description: SITE_DESCRIPTION,
   alternates: {
     canonical: "/",
   },
@@ -39,15 +39,28 @@ export const metadata: Metadata = {
       { url: "/logo.png", type: "image/png", sizes: "512x512" },
     ],
     apple: [{ url: "/logo.png", sizes: "512x512", type: "image/png" }],
+    shortcut: ["/favicon.ico"],
   },
   openGraph: {
-    title: "SwishIt — Basketball Minigames",
-    description:
-      "Free basketball puzzles and drafting games you can play in the browser—no account required.",
+    title: "SwishIt — Four Free Basketball Minigames",
+    description: SITE_DESCRIPTION,
     url: "/",
     siteName: "SwishIt",
     type: "website",
-    images: [{ url: "/logo.png", width: 512, height: 512, alt: "SwishIt" }],
+    images: [
+      {
+        url: "/logo.png",
+        width: 512,
+        height: 512,
+        alt: "SwishIt logo",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary",
+    title: "SwishIt — Four Free Basketball Minigames",
+    description: SITE_DESCRIPTION,
+    images: ["/logo.png"],
   },
   verification: {
     google: "VINL0ey_H5eW7kcCfmRzVscaNmCQ9fgCdd13aQzC57w",

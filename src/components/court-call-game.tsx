@@ -7,10 +7,12 @@ import {
   COURT_DIFFICULTY_LABELS,
   defenseRating,
   difficultyTuning,
+  finishingRating,
   meterGrade,
   meterZones,
-  offenseRating,
   passRating,
+  shootingRating,
+  speedRating,
   type CourtDifficulty,
   type CourtSquad,
 } from "@/lib/court-call";
@@ -24,6 +26,7 @@ import {
   type Camera3D,
 } from "@/lib/court-call-3d";
 import {
+  drawBasketball,
   drawCourtCallSprite,
   lerpFaceLive,
   restingFaceLive,
@@ -47,7 +50,12 @@ type Actor = {
   /** Last facing for dribble — ball sits in front this way. */
   faceX: number;
   faceY: number;
-  offense: number;
+  /** Jump / perimeter shooting (0–99). */
+  shooting: number;
+  /** Paint / at-rim finishing (0–99). */
+  finishing: number;
+  /** Sprint / burst (0–99). */
+  speed: number;
   defense: number;
   pass: number;
   /** Smooth live face morph — eased toward action targets each frame. */
@@ -61,8 +69,11 @@ const REBOUND_REACH = 2.35;
 /** Contested block while the shot is up. */
 const BLOCK_REACH = 2.55;
 /** Sim-time for every shot to reach the rim — same length near or deep. */
-const SHOT_FLIGHT_SEC = 0.72;
+const SHOT_FLIGHT_SEC = 0.85;
 const SHOT_HIT_RADIUS = 2.15;
+/** Visual rim height (matches hoop draw). */
+const RIM_H = 11.2;
+const SHOT_RELEASE_H = 2.55;
 
 type BallState = {
   x: number;
@@ -80,6 +91,10 @@ type BallState = {
   releaseContest: number | null;
   /** Distance to the rim at release. */
   releaseDistance: number | null;
+  /** Green window used to grade this shot's timing. */
+  releaseGreenWidth: number | null;
+  /** Which hand is dribbling (−1 left / +1 right), follows move direction. */
+  dribbleHand: -1 | 1;
 };
 
 type MeterState = {
@@ -91,6 +106,8 @@ type MeterState = {
   startedAt: number;
   /** Keep the frozen meter on screen until this timestamp. */
   holdUntil: number;
+  /** Green window width for this attempt (skill + distance). */
+  greenWidth: number;
 };
 
 type FxParticle = {
@@ -109,13 +126,25 @@ type InboundState = {
   fromId: string;
   toId: string;
   receiving: Side;
-  /** Baseline of the hoop that was scored on. */
+  /** True when inbounding from the top baseline (y ≈ 0). */
+  atTop: boolean;
+  /** OOB spot behind the baseline (outside the court). */
   baselineY: number;
-  /** Rough spot the receiver should run to. */
+  /** Rough spot the receiver should run to (in bounds). */
   floorY: number;
-  /** Set once the inbounder reaches the baseline. */
+  /** Set once the inbounder is OOB and the pass is armed. */
   releaseAt: number | null;
   catchAt: number | null;
+  /** Human pressed Space / Shoot to inbound or receive. */
+  userConfirmed: boolean;
+  /** When the inbound sequence began (for AFK auto-confirm). */
+  startedAt: number;
+};
+
+type ScoreCallout = {
+  text: string;
+  startedAt: number;
+  until: number;
 };
 
 type GameState = {
@@ -148,21 +177,78 @@ type GameState = {
   shotClock: number;
   /** Brief pause between quarters. */
   quarterBreakUntil: number;
+  /**
+   * Earliest time the offense may heave / attack freely after a new possession
+   * (inbound catch, steal, board). Stops instant full-court chucks.
+   */
+  possessionReadyAt: number;
+  /** Huge on-screen make callout (threes, etc.). */
+  callout: ScoreCallout | null;
 };
 
 const W = 50;
 const H = 94;
 /** Legacy pan clamps (court units) for the 3D sideline camera. */
 const VIEW_W = 50;
-const VIEW_H = 56;
+/**
+ * Along-court follow window. Smaller = camera tracks deeper into either end.
+ */
+const VIEW_H = 52;
 const PLAYER_R = 2.55;
 const PLAYER_GAP = 0.85;
-const BALL_R = 0.72;
+/** Court-unit radius — hand-sized next to chibi sprites. */
+const BALL_R = 2.25;
+/** Dribble cycle divisor — higher = longer time on each bounce (~1.0s). */
+const DRIBBLE_PERIOD = 320;
 const QUARTER_SEC = 60;
 const SHOT_CLOCK_SEC = 24;
 const REG_QUARTERS = 4;
 const SLOTS: CourtPos[] = ["PG", "SG", "SF", "PF", "C"];
 const MIN_SEPARATION = PLAYER_R * 2 + PLAYER_GAP;
+/** Settle window after a fresh possession before CPU can shoot. */
+const POSSESSION_SETTLE_MS = 1100;
+/** Beyond this rim distance the CPU never shoots (logo heaves). */
+const CPU_MAX_SHOT_DIST = 26;
+/** Half-court line — used for bring-up / frontcourt gates. */
+const HALF = H / 2;
+/** Drawn / legal three-point arc radius from the rim. */
+const THREE_POINT_R = 22;
+/** Release distance at or beyond this counts as a three. */
+const THREE_POINT_DIST = 21.2;
+
+const THREE_CALLOUTS = [
+  "MONEY!",
+  "THREE BALL!",
+  "FROM DOWNTOWN!",
+  "SPLASH!",
+  "BANG!",
+  "DRAIN IT!",
+  "IT'S GOOD!",
+  "FROM DEEP!",
+  "NOTHING BUT NET!",
+  "BOMBS AWAY!",
+];
+
+let threeCalloutCursor = 0;
+
+function nextThreeCallout(): string {
+  const text = THREE_CALLOUTS[threeCalloutCursor % THREE_CALLOUTS.length]!;
+  // Advance irregularly so the same phrase doesn't loop every make.
+  threeCalloutCursor += 1 + Math.floor(Math.random() * 2);
+  return text;
+}
+
+function triggerCallout(state: GameState, text: string, now: number, ms = 1600) {
+  state.callout = { text, startedAt: now, until: now + ms };
+}
+
+function markPossession(state: GameState, now: number, settleMs = POSSESSION_SETTLE_MS) {
+  state.possessionReadyAt = now + settleMs;
+}
+
+function isThreePointer(distance: number): boolean {
+  return distance >= THREE_POINT_DIST;
+}
 
 function formatClock(seconds: number) {
   const s = Math.max(0, Math.ceil(seconds - 1e-6));
@@ -249,7 +335,9 @@ function makeActors(you: CourtSquad, opp: CourtSquad): Actor[] {
       vy: 0,
       faceX: 0,
       faceY: -1,
-      offense: offenseRating(yp),
+      shooting: shootingRating(yp),
+      finishing: finishingRating(yp),
+      speed: speedRating(yp),
       defense: defenseRating(yp),
       pass: passRating(yp),
       faceLive: { ...restingFaceLive(youDna.expression) },
@@ -267,13 +355,33 @@ function makeActors(you: CourtSquad, opp: CourtSquad): Actor[] {
       vy: 0,
       faceX: 0,
       faceY: 1,
-      offense: offenseRating(op),
+      shooting: shootingRating(op),
+      finishing: finishingRating(op),
+      speed: speedRating(op),
       defense: defenseRating(op),
       pass: passRating(op),
       faceLive: { ...restingFaceLive(oppDna.expression) },
     });
   }
   return out;
+}
+
+/** 0.68 (slow big) → ~1.23 (elite guard). */
+function speedFactor(a: Actor): number {
+  return 0.68 + (a.speed / 99) * 0.55;
+}
+
+function maxSpeedFor(a: Actor): number {
+  return 9.2 + (a.speed / 99) * 10.5;
+}
+
+function clampActorSpeed(a: Actor) {
+  const max = maxSpeedFor(a);
+  const m = Math.hypot(a.vx, a.vy);
+  if (m > max) {
+    a.vx = (a.vx / m) * max;
+    a.vy = (a.vy / m) * max;
+  }
 }
 
 /** Pick a face target from live play, then ease toward it (no hard snaps). */
@@ -359,21 +467,74 @@ function updateFacing(a: Actor) {
 }
 
 /** Ball sits in front of the handler along their facing (not in the chest). */
+/** 0 at the floor, 1 at the top of the dribble. Dwells near the floor a beat. */
+function dribbleLift(now: number) {
+  const s = Math.abs(Math.sin(now / DRIBBLE_PERIOD));
+  // Soft floor dwell, then a punchy rise (more time "on the ground").
+  if (s < 0.22) return s * 0.35;
+  return 0.077 + ((s - 0.22) / 0.78) * 0.923;
+}
+
+/** World height of a possessed ball (court units). */
+function dribbleBallHeight(now: number) {
+  const lift = dribbleLift(now);
+  // Floor slap → hip/hand height (side dribble, not chest).
+  return 0.1 + lift * 1.35;
+}
+
+/**
+ * Dribble hand follows *screen* left/right (sprites stay upright).
+ * Move mapping: screen +x → court −y, screen +y → court −x.
+ */
+function dribbleHandFor(owner: Actor, prev: -1 | 1): -1 | 1 {
+  const screenRight = -owner.faceY;
+  const screenUp = owner.faceX;
+  if (Math.abs(screenRight) >= Math.abs(screenUp) * 0.85) {
+    if (screenRight >= 0.1) return 1;
+    if (screenRight <= -0.1) return -1;
+  } else {
+    if (screenUp >= 0.1) return 1;
+    if (screenUp <= -0.1) return -1;
+  }
+  return prev;
+}
+
 function placeDribbleBall(state: GameState, owner: Actor, now: number) {
   updateFacing(owner);
-  const bob = Math.abs(Math.sin(now / 110));
-  // Chibi torso is shorter than the old face-circle radius — keep the ball out front.
-  const forward = 2.35 + bob * 0.45;
-  // Push slightly toward the dominant horizontal side when cutting diagonally
-  // so up-left / up-right reads clearly as top-left / top-right of the body.
-  const sidePush = owner.faceX * 0.35;
-  state.ball.x = clamp(owner.x + owner.faceX * forward + sidePush * 0.25, 1.5, W - 1.5);
-  state.ball.y = clamp(owner.y + owner.faceY * forward, 1.5, H - 1.5);
+  const lift = dribbleLift(now);
+  const forward = 0.4 + lift * 0.3;
+  const lateral = 1.7;
+  const handSide = dribbleHandFor(owner, state.ball.dribbleHand);
+  state.ball.dribbleHand = handSide;
+
+  // Screen-right of an upright sprite ≈ −alongY; keep a touch of forward lean.
+  state.ball.x = clamp(owner.x + owner.faceX * forward, 1.5, W - 1.5);
+  state.ball.y = clamp(
+    owner.y + owner.faceY * forward - handSide * lateral,
+    1.5,
+    H - 1.5,
+  );
+}
+
+/** Parabolic shot height: release → peak → rim (not a flat skate across the floor). */
+function shotBallHeight(state: BallState): number {
+  const basketY = state.targetBasket === "opp" ? 4 : H - 4;
+  const release = Math.max(6, state.releaseDistance ?? 20);
+  const left = dist(state.x, state.y, 25, basketY);
+  const u = clamp(1 - left / release, 0, 1);
+  // Peak above the rim mid-flight so the arc reads clearly.
+  const peak = RIM_H + 3.8 + Math.min(4, release * 0.08);
+  // Quadratic Bezier: release → peak → rim.
+  const h =
+    (1 - u) * (1 - u) * SHOT_RELEASE_H +
+    2 * (1 - u) * u * peak +
+    u * u * RIM_H;
+  return h;
 }
 
 /**
  * Start a baseline inbound for `receiving`.
- * `atTop` = inbound from the top baseline (opp hoop end).
+ * `atTop` = inbound from behind the top baseline (opp hoop end).
  */
 function startInbound(
   state: GameState,
@@ -383,7 +544,8 @@ function startInbound(
   message: string,
   opts?: { slowMoMs?: number; scorePulse?: boolean; lastScorer?: Side | null },
 ) {
-  const baselineY = atTop ? 3.2 : H - 3.2;
+  // Stand behind the line — outside the court — like a real inbound.
+  const baselineY = atTop ? -1.6 : H + 1.6;
   const floorY = atTop ? 16 : H - 16;
 
   for (const a of state.actors) {
@@ -391,26 +553,38 @@ function startInbound(
     a.vy *= 0.35;
   }
 
-  const inbounder = state.actors
-    .filter((a) => a.side === receiving)
-    .sort(
+  const team = state.actors.filter((a) => a.side === receiving);
+  const human =
+    receiving === "you"
+      ? (state.actors.find((a) => a.id === state.controlId) ?? null)
+      : null;
+
+  // Prefer human as the in-bounds receiver so they control after the catch.
+  let inbounder = [...team].sort(
+    (a, b) =>
+      dist(a.x, a.y, 25, baselineY) - dist(b.x, b.y, 25, baselineY),
+  )[0]!;
+  let to: Actor;
+  if (human && team.length > 1) {
+    to = human;
+    const others = team.filter((a) => a.id !== human.id);
+    inbounder = [...others].sort(
       (a, b) =>
         dist(a.x, a.y, 25, baselineY) - dist(b.x, b.y, 25, baselineY),
     )[0]!;
-  const receiver =
-    receiving === "you"
-      ? (state.actors.find((a) => a.id === state.controlId) ??
-        state.actors.find((a) => a.side === "you")!)
-      : (state.actors.find((a) => a.side === "opp" && a.slot === "PG") ??
-        state.actors.find((a) => a.side === "opp")!);
-
-  let to = receiver;
-  if (to.id === inbounder.id) {
+  } else if (receiving === "opp") {
     to =
-      state.actors.find(
-        (a) => a.side === receiving && a.id !== inbounder.id && a.slot === "PG",
-      ) ??
-      state.actors.find((a) => a.side === receiving && a.id !== inbounder.id)!;
+      team.find((a) => a.slot === "PG" && a.id !== inbounder.id) ??
+      team.find((a) => a.id !== inbounder.id) ??
+      inbounder;
+    if (to.id === inbounder.id && team.length > 1) {
+      to = team.find((a) => a.id !== inbounder.id)!;
+    }
+  } else {
+    to = human ?? inbounder;
+    if (to.id === inbounder.id && team.length > 1) {
+      to = team.find((a) => a.id !== inbounder.id)!;
+    }
   }
 
   state.ball = {
@@ -426,27 +600,48 @@ function startInbound(
     timing: null,
     releaseContest: null,
     releaseDistance: null,
+    releaseGreenWidth: null,
+    dribbleHand: 1,
   };
-  state.meter = { active: false, t: 0, dir: 1, startedAt: 0, holdUntil: 0 };
+  state.meter = {
+    active: false,
+    t: 0,
+    dir: 1,
+    startedAt: 0,
+    holdUntil: 0,
+    greenWidth: 0.14,
+  };
   state.campTimer = 0;
   resetShotClock(state);
   if (opts?.slowMoMs) beginSlowMo(state, now, opts.slowMoMs);
+  // 1v1: nobody to pass to — step in-bounds with the ball after a short hold.
+  const solo = to.id === inbounder.id;
   state.inbound = {
     fromId: inbounder.id,
     toId: to.id,
     receiving,
-    baselineY,
-    floorY,
+    atTop,
+    baselineY: solo ? (atTop ? 6 : H - 6) : baselineY,
+    floorY: solo ? (atTop ? 10 : H - 10) : floorY,
     releaseAt: null,
     catchAt: null,
+    userConfirmed: receiving !== "you" || solo,
+    startedAt: now,
   };
+  // Prompt overwrites after the score callout once inbound starts moving.
   state.message = message;
   state.messageUntil = now + 2000;
   if (opts?.scorePulse) state.scorePulseUntil = now + 900;
   if (opts?.lastScorer !== undefined) state.lastScorer = opts.lastScorer;
 }
 
-function resetAfterScore(state: GameState, scorer: Side) {
+function resetAfterScore(
+  state: GameState,
+  scorer: Side,
+  opts?: { points?: number; three?: boolean },
+) {
+  const points = opts?.points ?? 2;
+  const three = opts?.three ?? false;
   const receiving: Side = scorer === "you" ? "opp" : "you";
   const now = performance.now();
   // Inbound from the baseline of the hoop that was just scored on.
@@ -455,16 +650,26 @@ function resetAfterScore(state: GameState, scorer: Side) {
     receiving,
     scorer === "you",
     now,
-    scorer === "you" ? "Swish!" : "THEY SCORE! · Your ball",
-    { slowMoMs: 850, scorePulse: true, lastScorer: scorer },
+    three
+      ? scorer === "you"
+        ? "THREE!"
+        : "THEY HIT A THREE! · Your ball"
+      : scorer === "you"
+        ? "Swish!"
+        : "THEY SCORE! · Your ball",
+    { slowMoMs: three ? 1100 : 850, scorePulse: true, lastScorer: scorer },
   );
+  if (three) {
+    state.scorePulseUntil = now + 1400;
+    triggerCallout(state, nextThreeCallout(), now, 1700);
+  }
   const hoopY = scorer === "you" ? 4 : H - 4;
-  burstFx(state, 25, hoopY, scorer === "you" ? "#fb923c" : "#60a5fa", 18);
+  burstFx(state, 25, hoopY, scorer === "you" ? "#fb923c" : "#60a5fa", three ? 28 : 18);
   burstText(
     state,
     25,
     hoopY + (scorer === "you" ? 6 : -6),
-    "+2",
+    `+${points}`,
     scorer === "you" ? "#fb923c" : "#93c5fd",
   );
 }
@@ -493,7 +698,8 @@ function inboundRunTarget(
 ): { x: number; y: number } {
   const lane = slotLaneX(a.slot);
   if (a.id === ib.fromId) {
-    return { x: clamp(25 + (lane - 25) * 0.15, 12, W - 12), y: ib.baselineY };
+    // Out of bounds, centered on the baseline behind the line.
+    return { x: clamp(25 + (lane - 25) * 0.12, 14, W - 14), y: ib.baselineY };
   }
   if (a.id === ib.toId) {
     return {
@@ -505,15 +711,50 @@ function inboundRunTarget(
     return {
       x: clamp(lane, 8, W - 8),
       y: clamp(
-        ib.floorY + (a.slot === "C" || a.slot === "PF" ? (ib.baselineY < H / 2 ? 4 : -4) : 2),
+        ib.floorY +
+          (a.slot === "C" || a.slot === "PF" ? (ib.atTop ? 4 : -4) : 2),
         6,
         H - 6,
       ),
     };
   }
-  // Scoring team retreats toward their own half.
-  const retreatY = a.side === "you" ? 62 : 32;
-  return { x: clamp(lane, 8, W - 8), y: retreatY };
+  // Scoring team sprints back into a half-court set on their rim.
+  const deep =
+    a.slot === "C" || a.slot === "PF"
+      ? 0
+      : a.slot === "SF"
+        ? 1
+        : 2;
+  const retreatY =
+    a.side === "you"
+      ? 76 - deep * 5
+      : 18 + deep * 5;
+  const shadeX = clamp(lane * 0.75 + 25 * 0.25, 7, W - 7);
+  return { x: shadeX, y: clamp(retreatY, 6, H - 6) };
+}
+
+/** Half-court drop spots while the ball is still being brought up. */
+function halfCourtDropSpot(a: Actor, assignment: Actor): { x: number; y: number } {
+  const deep =
+    a.slot === "C" || a.slot === "PF" ? 10 : a.slot === "SF" ? 6 : 3;
+  const dropY =
+    a.side === "you"
+      ? HALF + 4 + deep
+      : HALF - 4 - deep;
+  const lane = slotLaneX(a.slot);
+  // Stay in your lane; soft shade toward your man without chasing into the backcourt.
+  const x = clamp(lane * 0.7 + assignment.x * 0.3, 6, W - 6);
+  return { x, y: clamp(dropY, 8, H - 8) };
+}
+
+function ballInDefensiveHalf(defenderSide: Side, ballOwner: Actor): boolean {
+  return defenderSide === "you"
+    ? ballOwner.y > HALF - 1
+    : ballOwner.y < HALF + 1;
+}
+
+function manInDefensiveHalf(defenderSide: Side, man: Actor): boolean {
+  return defenderSide === "you" ? man.y > HALF - 5 : man.y < HALF + 5;
 }
 
 function burstFx(
@@ -583,6 +824,8 @@ function createState(
       timing: null,
       releaseContest: null,
       releaseDistance: null,
+      releaseGreenWidth: null,
+      dribbleHand: 1,
     },
     youScore: 0,
     oppScore: 0,
@@ -591,7 +834,14 @@ function createState(
     messageUntil: performance.now() + 1600,
     over: false,
     winner: null,
-    meter: { active: false, t: 0, dir: 1, startedAt: 0, holdUntil: 0 },
+    meter: {
+      active: false,
+      t: 0,
+      dir: 1,
+      startedAt: 0,
+      holdUntil: 0,
+      greenWidth: 0.14,
+    },
     camX: locked.x,
     camY: locked.y,
     fx: [],
@@ -604,6 +854,8 @@ function createState(
     quarterClock: QUARTER_SEC,
     shotClock: SHOT_CLOCK_SEC,
     quarterBreakUntil: 0,
+    possessionReadyAt: performance.now() + POSSESSION_SETTLE_MS,
+    callout: null,
   };
 }
 
@@ -887,7 +1139,7 @@ export function CourtCallGame({
           meter: meterVisible
             ? {
                 t: state.meter.t,
-                green: tuning.greenWidth,
+                green: state.meter.greenWidth || tuning.greenWidth,
                 frozen: !state.meter.active && now < state.meter.holdUntil,
               }
             : null,
@@ -924,21 +1176,21 @@ export function CourtCallGame({
 
   return (
     <div className="fixed inset-0 z-40 flex flex-col overflow-hidden bg-[var(--bg,#0c0a09)]">
-      <header className="flex shrink-0 items-center justify-between gap-2 px-3 pt-[max(0.35rem,env(safe-area-inset-top))] pb-0.5">
+      <header className="pointer-events-none absolute inset-x-0 top-0 z-30 flex items-start justify-between gap-2 px-3 pt-[max(0.35rem,env(safe-area-inset-top))]">
         <button
           type="button"
           onClick={onExit}
-          className="text-[10px] font-bold uppercase tracking-[0.18em] text-[var(--muted)]"
+          className="pointer-events-auto text-[10px] font-bold uppercase tracking-[0.18em] text-[var(--muted)] drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]"
         >
           ← Exit
         </button>
-        <div className="flex min-w-0 flex-col items-center leading-none">
-          <div className="font-[family-name:var(--font-display)] text-lg tracking-wide text-[var(--ink)] sm:text-xl">
+        <div className="pointer-events-none flex min-w-0 flex-col items-center leading-none">
+          <div className="font-[family-name:var(--font-display)] text-base tracking-wide text-[var(--ink)] drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)] sm:text-xl">
             <span className="text-[var(--orange-hot)]">{hud.you}</span>
             <span className="mx-1.5 text-[var(--muted)]">–</span>
             <span>{hud.opp}</span>
           </div>
-          <p className="mt-0.5 flex items-center gap-1.5 text-[9px] font-bold uppercase tracking-[0.12em] text-[var(--muted)]">
+          <p className="mt-0.5 flex items-center gap-1.5 text-[9px] font-bold uppercase tracking-[0.12em] text-[var(--muted)] drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
             <span className="text-[var(--orange-hot)]">
               {you.year} {you.team.abbreviation}
             </span>
@@ -958,7 +1210,7 @@ export function CourtCallGame({
             ) : null}
           </p>
         </div>
-        <div className="flex min-w-12 flex-col items-end leading-tight">
+        <div className="flex min-w-12 flex-col items-end leading-tight drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
           <span className="text-[9px] font-bold uppercase tracking-[0.14em] text-[var(--muted)]">
             {hud.quarter > REG_QUARTERS ? "OT" : `Q${hud.quarter}`}
           </span>
@@ -968,14 +1220,14 @@ export function CourtCallGame({
         </div>
       </header>
 
-      <div className="relative mx-auto min-h-0 w-full max-w-6xl flex-1 overflow-hidden px-2">
+      <div className="relative min-h-0 w-full flex-1 overflow-hidden">
         <canvas
           ref={canvasRef}
-          className="block h-full w-full touch-none rounded-xl border border-[var(--line)] bg-[#0c1220]"
+          className="block h-full w-full touch-none bg-[#0c1220]"
         />
 
         {intro ? (
-          <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden rounded-xl px-3 py-4 text-center">
+          <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden px-3 py-4 text-center">
             <div className="animate-tipoff-fly flex h-full flex-col items-center justify-center gap-4 pb-16">
               <p className="font-[family-name:var(--font-display)] text-3xl tracking-wide text-[#fff7ed] drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)] sm:text-4xl">
                 <span className="text-[#fb923c]">
@@ -1001,7 +1253,7 @@ export function CourtCallGame({
         ) : null}
 
         {hud.meter ? (
-          <div className="pointer-events-none absolute left-1/2 top-10 z-10 w-[70%] -translate-x-1/2">
+          <div className="pointer-events-none absolute left-1/2 top-12 z-10 w-[70%] -translate-x-1/2 sm:top-10">
             <ShotMeter
               t={hud.meter.t}
               greenWidth={hud.meter.green}
@@ -1011,19 +1263,19 @@ export function CourtCallGame({
         ) : null}
 
         {hud.slowMo && !intro ? (
-          <p className="pointer-events-none absolute left-1/2 bottom-3 z-10 -translate-x-1/2 rounded-full border border-white/20 bg-black/55 px-3 py-1 text-[9px] font-bold uppercase tracking-[0.22em] text-[#fdba74]">
+          <p className="pointer-events-none absolute left-1/2 bottom-24 z-10 -translate-x-1/2 rounded-full border border-white/20 bg-black/55 px-3 py-1 text-[9px] font-bold uppercase tracking-[0.22em] text-[#fdba74] sm:bottom-3">
             Slow-mo
           </p>
         ) : null}
 
         {hud.msg && !intro ? (
-          <p className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full border border-[var(--orange)]/40 bg-black/75 px-4 py-1.5 text-xs font-bold uppercase tracking-[0.14em] text-[var(--orange-hot)] shadow-[0_0_20px_rgba(249,115,22,0.35)]">
+          <p className="pointer-events-none absolute left-1/2 top-14 z-10 -translate-x-1/2 rounded-full border border-[var(--orange)]/40 bg-black/75 px-4 py-1.5 text-xs font-bold uppercase tracking-[0.14em] text-[var(--orange-hot)] shadow-[0_0_20px_rgba(249,115,22,0.35)]">
             {hud.msg}
           </p>
         ) : null}
 
         {hud.over ? (
-          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 rounded-xl bg-black/75 px-4">
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-black/75 px-4">
             <p className="font-[family-name:var(--font-display)] text-4xl tracking-wide text-[var(--orange-hot)]">
               {hud.you === hud.opp
                 ? "Tie game"
@@ -1043,22 +1295,20 @@ export function CourtCallGame({
             </button>
           </div>
         ) : null}
-      </div>
 
-      {/* Controls dock — one row: stick + spaced actions; difficulty tucked in. */}
-      {!hud.over && !intro ? (
-        <div className="mx-auto flex w-full max-w-6xl shrink-0 flex-col gap-1 px-2 pb-[max(0.35rem,env(safe-area-inset-bottom))] pt-1">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
+        {/* HUD chips + pads float over the court so the canvas keeps full height. */}
+        {!hud.over && !intro ? (
+          <>
+            <div className="pointer-events-none absolute left-3 top-[max(2.6rem,calc(env(safe-area-inset-top)+2.2rem))] z-20 flex items-center gap-1 sm:left-4">
               {(["easy", "normal", "hard"] as const).map((level) => (
                 <button
                   key={level}
                   type="button"
                   onClick={() => setDifficulty(level)}
-                  className={`rounded-full border px-2 py-0.5 text-[8px] font-bold uppercase tracking-[0.1em] ${
+                  className={`pointer-events-auto rounded-full border px-2 py-0.5 text-[8px] font-bold uppercase tracking-[0.1em] backdrop-blur-sm ${
                     difficulty === level
-                      ? "border-[var(--orange)] bg-[var(--orange)]/30 text-[var(--ink)]"
-                      : "border-[var(--line)] bg-black/40 text-[var(--muted)]"
+                      ? "border-[var(--orange)] bg-[var(--orange)]/35 text-[var(--ink)]"
+                      : "border-[var(--line)] bg-black/45 text-[var(--muted)]"
                   }`}
                 >
                   {COURT_DIFFICULTY_LABELS[level]}
@@ -1070,48 +1320,46 @@ export function CourtCallGame({
               aria-label="Court Call info"
               aria-expanded={infoOpen}
               onClick={() => setInfoOpen(true)}
-              className="info-glow flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-[var(--orange)] bg-black/40 text-sm font-semibold italic leading-none text-[var(--orange-hot)]"
+              className="info-glow absolute right-3 top-[max(2.6rem,calc(env(safe-area-inset-top)+2.2rem))] z-20 flex h-7 w-7 items-center justify-center rounded-full border border-[var(--orange)] bg-black/50 text-sm font-semibold italic leading-none text-[var(--orange-hot)] backdrop-blur-sm sm:right-4"
             >
               i
             </button>
-          </div>
 
-          {isTouch ? (
-            <div className="flex items-center gap-3 sm:gap-4">
-              <Joystick
-                visible
-                onChange={(nx, ny, active) => {
-                  stickRef.current = { active, nx, ny };
-                }}
-              />
-              <div className="flex min-w-0 flex-1 items-center justify-evenly gap-1.5">
-                <ActionBtn label="Steal" onPress={() => queueAction("steal")} />
-                <ActionBtn label="Block" onPress={() => queueAction("block")} />
-                <ActionBtn label="Board" onPress={() => queueAction("rebound")} />
-                <ActionBtn label="Shoot" onPress={() => queueAction("shoot")} />
-                <ActionBtn label="Pass" onPress={() => queueAction("pass")} />
+            {isTouch ? (
+              <div className="absolute inset-x-0 bottom-0 z-20 flex items-end justify-between gap-4 px-[max(1.75rem,env(safe-area-inset-left)+1.25rem)] pb-[max(0.65rem,env(safe-area-inset-bottom))] pr-[max(1.25rem,env(safe-area-inset-right)+0.75rem)] pt-2">
+                <Joystick
+                  visible
+                  onChange={(nx, ny, active) => {
+                    stickRef.current = { active, nx, ny };
+                  }}
+                />
+                <div className="flex max-w-[min(100%,22rem)] flex-1 items-center justify-evenly gap-2 pl-2">
+                  <ActionBtn label="Steal" onPress={() => queueAction("steal")} />
+                  <ActionBtn label="Block" onPress={() => queueAction("block")} />
+                  <ActionBtn label="Board" onPress={() => queueAction("rebound")} />
+                  <ActionBtn label="Shoot" onPress={() => queueAction("shoot")} />
+                  <ActionBtn label="Pass" onPress={() => queueAction("pass")} />
+                </div>
               </div>
-            </div>
-          ) : (
-            <p className="pb-1 text-center text-[10px] text-[var(--muted)]">
-              Arrows/WASD = screen directions · Space shoot · K pass · F block · G
-              steal · H board · {COURT_DIFFICULTY_LABELS[difficulty]}
-            </p>
-          )}
-        </div>
-      ) : (
-        <div className="mx-auto flex w-full max-w-6xl shrink-0 items-center justify-center gap-2 px-3 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1">
+            ) : (
+              <p className="pointer-events-none absolute bottom-2 left-1/2 z-20 w-[min(100%,36rem)] -translate-x-1/2 px-3 text-center text-[10px] text-[var(--muted)] drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)]">
+                Arrows/WASD move · Space shoot/inbound · K pass · F block · G
+                steal · H board · {COURT_DIFFICULTY_LABELS[difficulty]}
+              </p>
+            )}
+          </>
+        ) : !intro ? (
           <button
             type="button"
             aria-label="Court Call info"
             aria-expanded={infoOpen}
             onClick={() => setInfoOpen(true)}
-            className="info-glow flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--orange)] bg-black/40 text-base font-semibold italic leading-none text-[var(--orange-hot)]"
+            className="info-glow absolute bottom-3 left-1/2 z-20 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-[var(--orange)] bg-black/50 text-base font-semibold italic leading-none text-[var(--orange-hot)]"
           >
             i
           </button>
-        </div>
-      )}
+        ) : null}
+      </div>
 
       {infoOpen ? (
         <div
@@ -1305,22 +1553,64 @@ function stepInbound(state: GameState, now: number) {
     return;
   }
 
-  // Still running to the baseline — ball stays with the inbounder.
+  const humanOffense = ib.receiving === "you";
+  const humanIsFrom = from.id === state.controlId;
+  const humanIsTo = to.id === state.controlId;
+  const needsConfirm = humanOffense && (humanIsFrom || humanIsTo);
+
+  // Still running behind the baseline — ball stays with the inbounder.
   if (ib.releaseAt == null) {
     state.ball.ownerId = from.id;
     state.ball.inAir = false;
     state.ball.loose = false;
     placeDribbleBall(state, from, now);
     const spot = inboundRunTarget(from, ib);
-    if (dist(from.x, from.y, spot.x, spot.y) < 2.4) {
-      ib.releaseAt = now + 450;
-      ib.catchAt = now + 950;
-      state.message = "Inbound";
-      state.messageUntil = now + 1200;
-    } else if (state.lastScorer === "you") {
+    const atOob = dist(from.x, from.y, spot.x, spot.y) < 2.2;
+
+    // Don't soft-lock the game if the player never confirms.
+    if (needsConfirm && !ib.userConfirmed && now - ib.startedAt > 5000) {
+      ib.userConfirmed = true;
+    }
+
+    if (needsConfirm && !ib.userConfirmed) {
+      state.message = humanIsFrom
+        ? "Press Space to inbound"
+        : "Press Space to receive the inbound";
+      state.messageUntil = Math.max(state.messageUntil, now + 600);
+      // Stay ready OOB; don't arm the pass until Space.
+      return;
+    }
+
+    if (atOob) {
+      // Solo inbound: no pass — just put the ball in play on the floor.
+      if (from.id === to.id) {
+        state.ball.ownerId = to.id;
+        state.ball.inAir = false;
+        state.ball.loose = false;
+        state.ball.x = to.x;
+        state.ball.y = clamp(ib.floorY, PLAYER_R + 0.4, H - PLAYER_R - 0.4);
+        to.y = state.ball.y;
+        state.inbound = null;
+        markPossession(state, now);
+        state.message = to.side === "you" ? "Your ball — bring it up" : "Opp ball";
+        state.messageUntil = now + 1100;
+        return;
+      }
+      const windup = humanIsFrom ? 180 : 400;
+      ib.releaseAt = now + windup;
+      ib.catchAt = ib.releaseAt + 520;
+      state.message = humanOffense ? "Inbound!" : "Inbound";
+      state.messageUntil = now + 900;
+    } else if (ib.userConfirmed && humanIsFrom) {
+      state.message = "Stepping out…";
+      state.messageUntil = Math.max(state.messageUntil, now + 400);
+    } else if (ib.userConfirmed && humanIsTo) {
+      state.message = "Get open for the inbound";
+      state.messageUntil = Math.max(state.messageUntil, now + 400);
+    } else if (state.lastScorer === "you" && now < state.scorePulseUntil) {
       state.message = "Swish!";
       state.messageUntil = Math.max(state.messageUntil, now + 400);
-    } else {
+    } else if (!humanOffense) {
       state.message = "Inbound coming";
       state.messageUntil = Math.max(state.messageUntil, now + 400);
     }
@@ -1331,8 +1621,12 @@ function stepInbound(state: GameState, now: number) {
     state.ball.ownerId = from.id;
     state.ball.inAir = false;
     state.ball.loose = false;
+    // Hold OOB — plant on the spot.
+    const spot = inboundRunTarget(from, ib);
+    from.x = from.x * 0.85 + spot.x * 0.15;
+    from.y = from.y * 0.85 + spot.y * 0.15;
     placeDribbleBall(state, from, now);
-    state.message = "Inbound";
+    state.message = humanIsFrom ? "Passing in…" : "Inbound";
     state.messageUntil = Math.max(state.messageUntil, ib.catchAt ?? now + 800);
     return;
   }
@@ -1347,6 +1641,9 @@ function stepInbound(state: GameState, now: number) {
     state.ball.y = from.y + (to.y - from.y) * u;
     state.ball.vx = 0;
     state.ball.vy = 0;
+    // Inbounder steps back onto the court after the pass leaves their hands.
+    const inY = ib.atTop ? PLAYER_R + 0.8 : H - PLAYER_R - 0.8;
+    from.y += (inY - from.y) * Math.min(1, u * 1.4);
     return;
   }
 
@@ -1358,9 +1655,22 @@ function stepInbound(state: GameState, now: number) {
   state.ball.y = to.y;
   state.ball.vx = 0;
   state.ball.vy = 0;
+  // Snap inbounder fully in bounds.
+  from.y = clamp(from.y, PLAYER_R + 0.4, H - PLAYER_R - 0.4);
   state.inbound = null;
-  state.message = to.side === "you" ? "Your ball" : "Opp ball";
-  state.messageUntil = now + 900;
+  markPossession(state, now);
+  for (const a of state.actors) {
+    a.vx *= 0.2;
+    a.vy *= 0.2;
+    clampActorSpeed(a);
+  }
+  state.message =
+    to.id === state.controlId
+      ? "Your ball — bring it up"
+      : to.side === "you"
+        ? "Your ball"
+        : "Opp ball";
+  state.messageUntil = now + 1100;
   burstFx(state, to.x, to.y, to.side === "you" ? "#fb923c" : "#60a5fa", 10);
 }
 
@@ -1375,36 +1685,59 @@ function stepGame(
   // After a make: everyone runs to inbound spots — no teleports.
   if (state.inbound) {
     const ib = state.inbound;
-    stepInbound(state, now);
-    for (const a of state.actors) {
-      if (a.id === state.controlId && a.side === "you") {
-        // You can jog with the transition; if you're the inbounder and idle, auto-jog there.
-        a.vx = move.x * 14;
-        a.vy = move.y * 14;
-        if (a.id === ib.fromId && Math.hypot(move.x, move.y) < 0.2) {
-          const spot = inboundRunTarget(a, ib);
-          steerTo(a, spot.x, spot.y, dt, 14 * 7);
+    // Space / Shoot / Pass confirm inbound or receive while you're on offense.
+    if (ib.receiving === "you") {
+      for (const action of actions) {
+        if (action === "shoot" || action === "pass") {
+          ib.userConfirmed = true;
         }
+      }
+    }
+    stepInbound(state, now);
+    // Catch / solo put-in-play clears inbound — end the frame so Space
+    // doesn't also start a shot meter on the same press.
+    const live = state.inbound;
+    if (!live) return;
+
+    for (const a of state.actors) {
+      const sf = speedFactor(a);
+      const spot = inboundRunTarget(a, live);
+      const isFrom = a.id === live.fromId;
+      const isHuman = a.id === state.controlId && a.side === "you";
+
+      if (isHuman && isFrom && live.userConfirmed) {
+        // Auto walk behind the line, then the pass fires from stepInbound.
+        steerTo(a, spot.x, spot.y, dt, 16 * sf * 5.5);
+      } else if (isHuman && !isFrom) {
+        const jog = 11 * sf;
+        a.vx = move.x * jog;
+        a.vy = move.y * jog;
+        if (Math.hypot(move.x, move.y) < 0.2) {
+          steerTo(a, spot.x, spot.y, dt, jog * 4.5);
+        }
+      } else if (isHuman && isFrom && !live.userConfirmed) {
+        // Wait for Space — light manual jog allowed.
+        const jog = 10 * sf;
+        a.vx = move.x * jog;
+        a.vy = move.y * jog;
       } else {
-        const spot = inboundRunTarget(a, ib);
-        const rush = a.id === ib.fromId ? 22 : 16;
-        steerTo(a, spot.x, spot.y, dt, rush * tuning.aiSpeed * 7);
+        const defending = a.side !== live.receiving;
+        const rush = isFrom ? 12 : defending ? 15.5 : 8.5;
+        steerTo(a, spot.x, spot.y, dt, rush * tuning.aiSpeed * sf * 4.2);
       }
       updateFacing(a);
       a.x = clamp(a.x + a.vx * dt, PLAYER_R + 0.4, W - PLAYER_R - 0.4);
-      a.y = clamp(a.y + a.vy * dt, PLAYER_R + 0.4, H - PLAYER_R - 0.4);
-      a.vx *= 0.88;
-      a.vy *= 0.88;
+      // Inbounder may stand out of bounds behind the baseline.
+      const minY = isFrom ? -2.4 : PLAYER_R + 0.4;
+      const maxY = isFrom ? H + 2.4 : H - PLAYER_R - 0.4;
+      a.y = clamp(a.y + a.vy * dt, minY, maxY);
+      a.vx *= 0.84;
+      a.vy *= 0.84;
+      clampActorSpeed(a);
     }
-    separateActors(state.actors);
-    if (state.inbound && state.inbound.releaseAt == null) {
-      const from = state.actors.find((a) => a.id === state.inbound!.fromId);
-      if (from) placeDribbleBall(state, from, now);
-    } else if (
-      state.inbound?.releaseAt != null &&
-      now < state.inbound.releaseAt
-    ) {
-      const from = state.actors.find((a) => a.id === state.inbound!.fromId);
+    separateActors(state.actors.filter((a) => a.id !== live.fromId));
+    if (live.releaseAt == null || now < live.releaseAt) {
+      const from = state.actors.find((a) => a.id === live.fromId);
       if (from) placeDribbleBall(state, from, now);
     }
     return;
@@ -1438,9 +1771,9 @@ function stepGame(
     return;
   }
 
-  const speed = 18;
   const controlled = state.actors.find((a) => a.id === state.controlId);
   if (controlled && controlled.side === "you") {
+    const speed = 14.5 * speedFactor(controlled);
     controlled.vx = move.x * speed;
     controlled.vy = move.y * speed;
   }
@@ -1464,10 +1797,12 @@ function stepGame(
 
   for (const a of state.actors) {
     updateFacing(a);
+    clampActorSpeed(a);
     a.x = clamp(a.x + a.vx * dt, PLAYER_R + 0.4, W - PLAYER_R - 0.4);
     a.y = clamp(a.y + a.vy * dt, PLAYER_R + 0.4, H - PLAYER_R - 0.4);
     a.vx *= 0.86;
     a.vy *= 0.86;
+    clampActorSpeed(a);
     updateActorFaceLive(state, a, dt, now);
   }
   separateActors(state.actors, state.ball.ownerId);
@@ -1549,8 +1884,8 @@ function applySpacingSteer(state: GameState, a: Actor, dt: number) {
     const dy = a.y - other.y;
     const d = Math.hypot(dx, dy) || 0.01;
     if (d < MIN_SEPARATION * 1.15) {
-      // Ease off when the other guy has the ball so drives can slip through.
-      const againstHandler = state.ball.ownerId === other.id ? 0.45 : 1;
+      // Mild ease-off vs the handler — still allow bodying up on drives.
+      const againstHandler = state.ball.ownerId === other.id ? 0.78 : 1;
       const force =
         ((MIN_SEPARATION * 1.15 - d) / MIN_SEPARATION) * 36 * dt * againstHandler;
       a.vx += (dx / d) * force;
@@ -1667,8 +2002,8 @@ function onBallDefender(state: GameState, ballOwner: Actor): Actor | null {
 }
 
 /**
- * Man-to-man shade between the assignment and the basket.
- * Intentionally lags movers so handlers can juke / blow by.
+ * Half-court man-to-man: stay between your man and the rim.
+ * No ball-chasing — help only when the ball is in the paint and your man is parked.
  */
 function defenseSpot(
   a: Actor,
@@ -1680,33 +2015,40 @@ function defenseSpot(
   const basketY = a.side === "you" ? H - 4 : 4;
   const onBall = ballOwner?.id === assignment.id;
   const manSpeed = Math.hypot(assignment.vx, assignment.vy);
+  const manToRim = dist(assignment.x, assignment.y, 25, basketY);
+  const driving =
+    onBall &&
+    manToRim < 26 &&
+    (a.side === "you"
+      ? assignment.vy > 2.5 || manSpeed > 6
+      : assignment.vy < -2.5 || manSpeed > 6);
 
-  // Reaction lag — faster movers get defenders crossed up.
-  const lag = onBall ? 0.22 + Math.min(0.28, manSpeed * 0.018) : 0.1;
-  const predX = assignment.x - assignment.vx * lag;
-  const predY = assignment.y - assignment.vy * lag;
+  const lag = onBall ? (driving ? 0.05 : 0.1 + Math.min(0.1, manSpeed * 0.01)) : 0.05;
+  const predX = assignment.x + assignment.vx * lag;
+  const predY = assignment.y + assignment.vy * lag;
 
   const toBx = 25 - predX;
   const toBy = basketY - predY;
   const toB = Math.hypot(toBx, toBy) || 1;
-  // Comfortable cushion — never sit on top of the ball.
-  const cushion = onBall ? (manSpeed < 3 ? 3.4 : 4.2) : 2.9;
-  const wobbleX = Math.sin(phase * 2.2) * (onBall ? 0.7 : 1.3);
-  const wobbleY = Math.cos(phase * 1.7) * (onBall ? 0.45 : 1.0);
+  const cushion = onBall ? (driving ? 2.2 : manSpeed < 3 ? 2.7 : 3.2) : 2.7;
+  const wobbleX = Math.sin(phase * 2.2) * (onBall ? 0.3 : 0.9);
+  const wobbleY = Math.cos(phase * 1.7) * (onBall ? 0.2 : 0.75);
 
   let x = predX + (toBx / toB) * cushion + wobbleX;
   let y = predY + (toBy / toB) * cushion + wobbleY;
 
-  // Blown by: man is closer to the rim than we are — recover to the paint.
-  const manToRim = dist(assignment.x, assignment.y, 25, basketY);
   const meToRim = dist(a.x, a.y, 25, basketY);
-  if (manToRim < meToRim - 1.2) {
-    x = assignment.x * 0.35 + 25 * 0.65;
-    y = assignment.y * 0.4 + basketY * 0.6;
+  if (manToRim < meToRim - 0.8) {
+    // Recover between your man and the rim — still your man, not the ball.
+    x = assignment.x * 0.4 + 25 * 0.6;
+    y = assignment.y * 0.45 + basketY * 0.55;
   } else if (!onBall && ballOwner) {
-    // Off-ball: stay with man, light ball help — don't leave the cut.
-    x = x * 0.78 + ballOwner.x * 0.12 + assignment.x * 0.1;
-    y = y * 0.82 + assignment.y * 0.18;
+    const ballToRim = dist(ballOwner.x, ballOwner.y, 25, basketY);
+    // Weak-side help ONLY if the ball is in the paint and your man isn't a cutter.
+    if (ballToRim < 12 && manToRim > 16) {
+      x = x * 0.7 + 25 * 0.2 + ballOwner.x * 0.1;
+      y = y * 0.65 + basketY * 0.25 + ballOwner.y * 0.1;
+    }
   }
 
   return { x: clamp(x, 3.5, W - 3.5), y: clamp(y, 3.5, H - 3.5) };
@@ -1782,6 +2124,7 @@ function tryGrabLooseBall(state: GameState, now: number) {
   state.ball.x = best.a.x;
   state.ball.y = best.a.y;
   resetShotClock(state);
+  markPossession(state, now, 700);
   state.message = `${best.a.lastName} boards!`;
   state.messageUntil = now + 900;
   burstFx(state, best.a.x, best.a.y, best.a.side === "you" ? "#fb923c" : "#60a5fa", 10);
@@ -1799,10 +2142,14 @@ function tryAerialContest(
     if (shooter && a.side === shooter.side) continue;
     const d = dist(a.x, a.y, state.ball.x, state.ball.y);
     if (d > 2.8) continue;
+    const shootSkill =
+      shooter != null
+        ? (shooter.shooting + shooter.finishing) * 0.5
+        : 70;
     const rate =
       0.012 *
       tuning.aiSpeed *
-      clamp((a.defense - (shooter?.offense ?? 70) + 40) / 100, 0.4, 1.4);
+      clamp((a.defense - shootSkill + 40) / 100, 0.4, 1.4);
     if (Math.random() < rate) {
       // Tip into a live loose ball — no teleport.
       state.ball.loose = true;
@@ -1844,7 +2191,8 @@ function aiThink(
   const hasBall = state.ball.ownerId === a.id && !state.ball.loose;
   const attackBasketY = a.side === "you" ? 4 : H - 4;
   const defendBasketY = a.side === "you" ? H - 4 : 4;
-  const spd = 15 * tuning.aiSpeed;
+  const sf = speedFactor(a);
+  const spd = 12.5 * tuning.aiSpeed * sf;
   const ballOwner =
     state.ball.ownerId && !state.ball.loose
       ? state.actors.find((x) => x.id === state.ball.ownerId) ?? null
@@ -1854,7 +2202,7 @@ function aiThink(
   );
 
   if (state.ball.loose) {
-    steerTo(a, state.ball.x, state.ball.y, dt, 17 * tuning.aiSpeed * 8);
+    steerTo(a, state.ball.x, state.ball.y, dt, 14 * tuning.aiSpeed * sf * 6);
     applySpacingSteer(state, a, dt);
     return;
   }
@@ -1864,52 +2212,109 @@ function aiThink(
     const attackMode = Math.floor(phase * 0.55) % 4;
     const gap = nearestFoeDist(state, a);
     const rimY = attackBasketY + (a.side === "you" ? 9 : -9);
+    const rimDist = dist(a.x, a.y, 25, attackBasketY);
+    const inFrontcourt = a.side === "you" ? a.y < HALF - 2 : a.y > HALF + 2;
+    const settled = now >= state.possessionReadyAt;
+    const shotClockPanic = state.shotClock <= 5;
+    const pressure = defensePressure(state, a);
+
     let targetX: number;
     let targetY: number;
-    if (attackMode === 0 || gap > 3.8) {
-      // Explode to the rim / blow-by lane
+    if (!inFrontcourt || !settled) {
+      // Bring it up — advance past half before hunting a shot.
+      const advanceY =
+        a.side === "you"
+          ? clamp(a.y - 14, 18, HALF - 4)
+          : clamp(a.y + 14, HALF + 4, H - 18);
+      targetX = clamp(25 + Math.sin(phase * 1.6) * 6, 10, W - 10);
+      targetY = advanceY;
+      steerTo(a, targetX, targetY, dt, spd * 7.2);
+    } else if ((attackMode === 0 || gap > 4.4) && gap > 2.6 && pressure.veryClose === 0) {
+      // Attack the rim only with a real lane — not every open frame.
       targetX = clamp(25 + Math.sin(phase * 3.1) * 2.5, 10, W - 10);
       targetY = rimY;
+      steerTo(a, targetX, targetY, dt, spd * (gap > 4 ? 8.2 : 6.8));
     } else if (attackMode === 1) {
-      // Drive the slot lane
       targetX = clamp(slotLaneX(a.slot) + Math.sin(phase * 2) * 2, 7, W - 7);
       targetY = rimY + (a.side === "you" ? 4 : -4);
+      steerTo(a, targetX, targetY, dt, spd * 6.4);
     } else if (attackMode === 2) {
-      // Hesitation juke, then attack
       targetX = clamp(a.x + Math.sin(phase * 5.5) * 7, 6, W - 6);
       targetY = clamp(a.y + (a.side === "you" ? -3 : 3), 6, H - 6);
+      steerTo(a, targetX, targetY, dt, spd * 5.8);
     } else {
-      // Attack middle off a screen angle
       targetX = clamp(25 + Math.cos(phase * 2.2) * 5, 9, W - 9);
       targetY = rimY + (a.side === "you" ? 6 : -6);
+      steerTo(a, targetX, targetY, dt, spd * 6.2);
     }
-    const driveAccel = gap > 3.5 ? spd * 11.5 : spd * 8.5;
-    steerTo(a, targetX, targetY, dt, driveAccel);
 
-    const rimDist = dist(a.x, a.y, 25, attackBasketY);
-    // Shoot a lot more — paint, midrange, and pull-ups.
-    const shootRate =
-      rimDist < 11
-        ? 2.6
-        : rimDist < 16
-          ? 1.9
-          : rimDist < 22
-            ? 1.15
-            : rimDist < 28
-              ? 0.55
-              : 0.12;
-    if (Math.random() < dt * shootRate * tuning.aiSpeed) {
-      launchShot(state, a, 0.48 + (Math.random() - 0.5) * 0.28);
-    } else if (Math.random() < dt * 0.22) {
+    const finishBias = a.finishing / 99;
+    const shootBias = a.shooting / 99;
+    // No logo heaves. Backcourt / unsettled = zero. Deep only on shot-clock panic.
+    let shootRate = 0;
+    if (settled && (inFrontcourt || shotClockPanic)) {
+      if (rimDist < 11) {
+        shootRate =
+          pressure.veryClose > 0
+            ? 0.55 + finishBias * 0.7
+            : 1.35 + finishBias * 1.6;
+      } else if (rimDist < 16) {
+        shootRate =
+          pressure.nearest < 2.8
+            ? 0.25 + finishBias * 0.35
+            : 0.75 + finishBias * 1.0;
+      } else if (rimDist < 22) {
+        shootRate =
+          pressure.nearest < 3.2
+            ? 0.08 + shootBias * 0.25
+            : 0.28 + shootBias * 0.85;
+      } else if (rimDist <= CPU_MAX_SHOT_DIST) {
+        shootRate = shotClockPanic
+          ? 0.55 + shootBias * 0.4
+          : pressure.nearest >= 3.6
+            ? 0.06 + shootBias * 0.35
+            : 0;
+      } else if (shotClockPanic && rimDist < 34) {
+        shootRate = 0.35;
+      }
+    }
+
+    const wantPass =
+      (!inFrontcourt && settled) ||
+      (pressure.veryClose > 0 && rimDist > 12) ||
+      (rimDist > 18 && pressure.nearest < 3.0);
+
+    if (shootRate > 0 && Math.random() < dt * shootRate * tuning.aiSpeed) {
+      const skill = rimDist < 16 ? a.finishing : a.shooting;
+      const timing =
+        0.42 +
+        (skill - 70) / 220 +
+        (Math.random() - 0.5) * (0.34 - (skill - 60) / 280);
+      launchShot(state, a, clamp(timing, 0.12, 0.88));
+    } else if (Math.random() < dt * (wantPass ? 0.55 : 0.2)) {
       const mates = state.actors
         .filter((t) => t.side === a.side && t.id !== a.id)
-        .sort(
-          (p, q) =>
-            dist(p.x, p.y, 25, attackBasketY) - dist(q.x, q.y, 25, attackBasketY),
-        );
-      // Prefer cutters near the rim
-      const target = mates.find((m) => dist(m.x, m.y, 25, attackBasketY) < 16) ?? mates[0];
-      if (target && dist(a.x, a.y, target.x, target.y) < 24) {
+        .sort((p, q) => {
+          const pFront =
+            (a.side === "you" ? p.y : H - p.y) - (a.side === "you" ? q.y : H - q.y);
+          const pRim = dist(p.x, p.y, 25, attackBasketY);
+          const qRim = dist(q.x, q.y, 25, attackBasketY);
+          // Prefer teammates ahead / closer to the rim, still open.
+          return pRim - qRim + pFront * 0.15;
+        });
+      const target =
+        mates.find(
+          (m) =>
+            dist(m.x, m.y, 25, attackBasketY) < 16 &&
+            nearestFoeDist(state, m) > 2.8,
+        ) ??
+        mates.find((m) => {
+          const ahead =
+            a.side === "you" ? m.y < a.y - 2 : m.y > a.y + 2;
+          return ahead && dist(a.x, a.y, m.x, m.y) < 22;
+        }) ??
+        mates[0];
+      if (target && dist(a.x, a.y, target.x, target.y) < 26) {
         doPass(state, a, target);
       }
     }
@@ -1920,7 +2325,7 @@ function aiThink(
   if (state.ball.inAir) {
     const crashX = state.ball.x + (slotLaneX(a.slot) - 25) * 0.2;
     const crashY = state.ball.y + (a.side === "you" ? 1.5 : -1.5);
-    steerTo(a, crashX, crashY, dt, 15 * tuning.aiSpeed * 8);
+    steerTo(a, crashX, crashY, dt, 12 * tuning.aiSpeed * sf * 6);
     applySpacingSteer(state, a, dt);
     return;
   }
@@ -1929,7 +2334,7 @@ function aiThink(
     const spot = offenseSpot(a, ballOwner, now, state);
     // Cutters sprint; screeners plant a bit slower.
     const cutting = dist(spot.x, spot.y, 25, attackBasketY) < 14;
-    steerTo(a, spot.x, spot.y, dt, spd * (cutting ? 9.2 : 7.2));
+    steerTo(a, spot.x, spot.y, dt, spd * (cutting ? 7.2 : 5.6));
   } else if (ballOwner) {
     const assignment = manAssignment(a, state);
     if (!assignment) {
@@ -1937,44 +2342,58 @@ function aiThink(
       return;
     }
 
-    // Transition D — sprint back if still stuck in the frontcourt.
-    const inFrontcourt =
-      a.side === "you" ? a.y < H * 0.48 : a.y > H * 0.52;
-    const ballAttackingUs =
-      a.side === "you" ? ballOwner.y > H * 0.42 : ballOwner.y < H * 0.58;
-    if (inFrontcourt && ballAttackingUs) {
-      const recoverY =
-        a.side === "you"
-          ? Math.max(assignment.y, ballOwner.y, H * 0.58)
-          : Math.min(assignment.y, ballOwner.y, H * 0.42);
-      steerTo(a, assignment.x * 0.7 + 25 * 0.3, recoverY, dt, spd * 12);
+    const onBall = assignment.id === ballOwner.id;
+    const ballFront = ballInDefensiveHalf(a.side, ballOwner);
+    const manFront = manInDefensiveHalf(a.side, assignment);
+    const meToRim = dist(a.x, a.y, 25, defendBasketY);
+    const manToRim = dist(assignment.x, assignment.y, 25, defendBasketY);
+    const ballToRim = dist(ballOwner.x, ballOwner.y, 25, defendBasketY);
+
+    // Backcourt / bring-up: drop to a half-court set. Do NOT chase the ball.
+    if (!ballFront) {
+      const drop = halfCourtDropSpot(a, assignment);
+      // If you're still stuck past half toward their rim, sprint back first.
+      const stuckUpcourt =
+        a.side === "you" ? a.y < HALF - 2 : a.y > HALF + 2;
+      steerTo(
+        a,
+        drop.x,
+        drop.y,
+        dt,
+        spd * (stuckUpcourt ? 10.5 : 7.5),
+      );
       applySpacingSteer(state, a, dt);
       return;
     }
 
-    const onBall = assignment.id === ballOwner.id;
+    // Ball is in the half court — pick up your man (or wait at the arc for him).
+    if (!manFront && !onBall) {
+      const gate = halfCourtDropSpot(a, assignment);
+      steerTo(a, gate.x, gate.y, dt, spd * 7.2);
+      applySpacingSteer(state, a, dt);
+      return;
+    }
+
     const camping =
       ballOwner.side === "you" &&
       state.campTimer > 1.6;
-    const blownBy =
-      dist(assignment.x, assignment.y, 25, defendBasketY) <
-      dist(a.x, a.y, 25, defendBasketY) - 1.2;
+    const blownBy = manToRim < meToRim - 0.9;
     const spot = defenseSpot(a, assignment, ballOwner, now);
-    // Chase hard when beaten; stay patient on-ball so jukes work.
     const defAccel = blownBy
-      ? spd * 11
+      ? spd * 9.5
       : onBall
-        ? spd * 6.2
-        : spd * 7.4;
+        ? spd * (ballToRim < 20 ? 7.4 : 6.2)
+        : spd * 6.4;
     steerTo(a, spot.x, spot.y, dt, defAccel);
 
-    // Steals — rarer unless the handler is camping AFK.
+    // Steals only in the half court, mostly on-ball.
     const pressure = defensePressure(state, ballOwner);
     const myDist = dist(a.x, a.y, state.ball.x, state.ball.y);
     const camp = ballOwner.side === "you" ? state.campTimer : 0;
-    const stealReach = (onBall ? STEAL_REACH - 0.15 : STEAL_REACH - 0.35) + (camp > 2 ? 0.25 : 0);
-    if (myDist < stealReach && !blownBy) {
-      const baseRate = onBall ? 0.18 : 0.05;
+    const stealReach =
+      (onBall ? STEAL_REACH - 0.15 : STEAL_REACH - 0.45) + (camp > 2 ? 0.25 : 0);
+    if (onBall && myDist < stealReach && !blownBy) {
+      const baseRate = 0.16;
       const stealRate =
         (baseRate + Math.min(1.2, camp * 0.35) + (camping ? 0.4 : 0)) *
         tuning.aiSpeed;
@@ -1991,6 +2410,7 @@ function aiThink(
           state.ball.ownerId = a.id;
           state.campTimer = 0;
           resetShotClock(state);
+          markPossession(state, now);
           state.message =
             camp > 2 ? `${a.lastName} takes it!` : `${a.lastName} steals!`;
           state.messageUntil = now + 1000;
@@ -2001,7 +2421,7 @@ function aiThink(
     }
   } else {
     const spot = offenseSpot(a, null, now, state);
-    steerTo(a, spot.x, spot.y, dt, spd * 5.5);
+    steerTo(a, spot.x, spot.y, dt, spd * 4.5);
   }
   applySpacingSteer(state, a, dt);
 }
@@ -2024,10 +2444,11 @@ function handleAction(
       !state.ball.loose
     ) {
       const timing = state.meter.t;
+      const greenW = state.meter.greenWidth || tuning.greenWidth;
       state.meter.active = false;
       state.meter.holdUntil = now + 1100;
       launchShot(state, me, timing);
-      const grade = meterGrade(timing, tuning.greenWidth);
+      const grade = meterGrade(timing, greenW);
       state.message =
         grade === "green"
           ? `${me.lastName} — money!`
@@ -2047,12 +2468,28 @@ function handleAction(
       !state.meter.active &&
       now >= state.meter.holdUntil
     ) {
+      const attackY = me.side === "you" ? 4 : H - 4;
+      const distToRim = dist(me.x, me.y, 25, attackY);
+      const skill =
+        distToRim <= 14
+          ? me.finishing
+          : distToRim <= 22
+            ? me.shooting * 0.65 + me.finishing * 0.35
+            : me.shooting;
+      // Elite shooters get a wider green; brick specialists get a thin one.
+      const greenWidth = clamp(
+        tuning.greenWidth * (0.72 + (skill - 55) / 90) *
+          (distToRim > 22 ? 0.85 : distToRim > 14 ? 0.95 : 1.08),
+        0.05,
+        0.28,
+      );
       state.meter = {
         active: true,
         t: 0,
         dir: 1,
         startedAt: now,
         holdUntil: 0,
+        greenWidth,
       };
       for (const a of state.actors) {
         a.vx = 0;
@@ -2102,6 +2539,7 @@ function handleAction(
         if (Math.random() < chance) {
           state.ball.ownerId = me.id;
           resetShotClock(state);
+          markPossession(state, now);
           state.message = "STEAL!";
           state.messageUntil = now + 1000;
           burstFx(state, me.x, me.y, "#34d399", 16);
@@ -2135,8 +2573,12 @@ function handleAction(
       const d = dist(me.x, me.y, state.ball.x, state.ball.y);
       if (d < BLOCK_REACH) {
         const shooter = state.actors.find((a) => a.id === state.ball.shooterId);
+        const shootSkill =
+          shooter != null
+            ? (shooter.shooting + shooter.finishing) * 0.5
+            : 70;
         const chance = clamp(
-          (me.defense - (shooter?.offense ?? 70) + 25) / 130 + tuning.stealBonus * 0.5,
+          (me.defense - shootSkill + 25) / 130 + tuning.stealBonus * 0.5,
           0.12,
           0.65,
         );
@@ -2197,6 +2639,7 @@ function tryPlayerRebound(state: GameState, me: Actor, now: number) {
   state.ball.x = me.x;
   state.ball.y = me.y;
   resetShotClock(state);
+  markPossession(state, now, 700);
   state.message = "BOARD!";
   state.messageUntil = now + 900;
   burstFx(state, me.x, me.y, "#fdba74", 14);
@@ -2225,7 +2668,7 @@ function shotMakeChance(
   const tight = contest < 2.5;
   const atRim = distance <= 9;
   const paint = distance <= 14;
-  const mid = distance <= 22;
+  const mid = distance < THREE_POINT_DIST;
 
   // Money look: green + wide open + next to the basket → always goes.
   if (grade === "green" && wideOpen && atRim) return 1;
@@ -2234,29 +2677,39 @@ function shotMakeChance(
   if (grade === "green" && wideOpen && paint) return 0.97;
   if (grade === "green" && open && paint) return 0.94;
 
-  let make = 0.42 + (shooter.offense - 70) / 120 + tuning.makeBonus;
+  // Blend skill by shot type — Shaq finishes, Curry shoots.
+  const skill = atRim
+    ? shooter.finishing
+    : paint
+      ? shooter.finishing * 0.72 + shooter.shooting * 0.28
+      : mid
+        ? shooter.shooting * 0.7 + shooter.finishing * 0.3
+        : shooter.shooting;
 
-  if (grade === "green") make += 0.34;
+  let make = 0.38 + (skill - 70) / 95 + tuning.makeBonus;
+
+  if (grade === "green") make += 0.32;
   else if (grade === "yellow") make += 0.08;
   else make -= 0.28;
 
   // Distance falloff (gentler near rim, steeper from deep).
-  if (atRim) make += 0.22;
-  else if (paint) make += 0.1;
-  else if (mid) make -= (distance - 14) / 55;
-  else make -= 0.12 + (distance - 22) / 40;
+  if (atRim) make += 0.18 + (shooter.finishing - 70) / 220;
+  else if (paint) make += 0.08;
+  else if (mid) make -= (distance - 14) / 50 + (78 - shooter.shooting) / 180;
+  else make -= 0.14 + (distance - 22) / 36 + (80 - shooter.shooting) / 140;
 
-  // Contest pressure from release spacing.
+  // Contest vs defense still bites.
   if (wideOpen) make += 0.14;
   else if (open) make += 0.06;
   else if (tight) make -= tuning.contestPenalty + clamp((2.5 - contest) / 4, 0, 0.2);
   else make -= tuning.contestPenalty * 0.55;
 
-  // Floor/ceiling: bricks can still brick; open greens stay very high.
-  if (grade === "green" && open) return clamp(make, 0.82, 0.99);
-  if (grade === "green") return clamp(make, 0.55, 0.96);
-  if (grade === "yellow") return clamp(make, 0.22, 0.78);
-  return clamp(make, 0.04, 0.42);
+  // Poor shooters can't green their way out of deep bricks as easily.
+  const greenFloor = atRim || paint ? 0.78 : clamp(0.55 + (shooter.shooting - 60) / 120, 0.45, 0.82);
+  if (grade === "green" && open) return clamp(make, greenFloor, 0.99);
+  if (grade === "green") return clamp(make, Math.min(0.55, greenFloor - 0.08), 0.96);
+  if (grade === "yellow") return clamp(make, 0.18, 0.78);
+  return clamp(make, 0.03, 0.4);
 }
 
 function launchShot(state: GameState, shooter: Actor, timing: number) {
@@ -2280,6 +2733,14 @@ function launchShot(state: GameState, shooter: Actor, timing: number) {
   state.ball.vy = (dy / m) * speed;
   state.ball.x = shooter.x;
   state.ball.y = shooter.y;
+  const skill =
+    state.ball.releaseDistance != null && state.ball.releaseDistance <= 14
+      ? shooter.finishing
+      : shooter.shooting;
+  state.ball.releaseGreenWidth =
+    shooter.id === state.controlId && state.meter.greenWidth > 0
+      ? state.meter.greenWidth
+      : clamp(0.1 + (skill - 60) / 280, 0.06, 0.22);
   state.meter.active = false;
   // Your shot — brief slow-mo sized for the fixed flight window.
   if (shooter.id === state.controlId) {
@@ -2300,6 +2761,7 @@ function doPass(state: GameState, from: Actor, to: Actor) {
   state.ball.timing = null;
   state.ball.releaseContest = null;
   state.ball.releaseDistance = null;
+  state.ball.releaseGreenWidth = null;
   void from;
 }
 
@@ -2321,7 +2783,9 @@ function resolveShot(
   const contest = state.ball.releaseContest ?? nearestContest(state, shooter);
 
   const timing = state.ball.timing ?? 0.5;
-  const grade = meterGrade(timing, tuning.greenWidth);
+  const greenW =
+    state.ball.releaseGreenWidth ?? state.meter.greenWidth ?? tuning.greenWidth;
+  const grade = meterGrade(timing, greenW);
   const perfect = grade === "green";
   const make = shotMakeChance(shooter, distance, contest, grade, tuning);
 
@@ -2332,11 +2796,28 @@ function resolveShot(
   state.ball.timing = null;
   state.ball.releaseContest = null;
   state.ball.releaseDistance = null;
+  state.ball.releaseGreenWidth = null;
+
+  // Park the rock on the rim spot so the last frame reads as through-the-hoop / iron.
+  state.ball.x = 25;
+  state.ball.y = basketY;
+  state.ball.vx = 0;
+  state.ball.vy = 0;
 
   if (Math.random() < make) {
-    if (shooter.side === "you") state.youScore += 2;
-    else state.oppScore += 2;
-    resetAfterScore(state, shooter.side);
+    const three = isThreePointer(distance);
+    const points = three ? 3 : 2;
+    if (shooter.side === "you") state.youScore += points;
+    else state.oppScore += points;
+    burstFx(state, 25, basketY, "#fb923c", three ? 28 : 20);
+    burstText(
+      state,
+      25,
+      basketY - 2,
+      three ? "THREE" : "SWISH",
+      "#fff7ed",
+    );
+    resetAfterScore(state, shooter.side, { points, three });
   } else {
     // Rim bounce — live loose ball for a contested rebound. Camera stays.
     const rimSide = Math.random() < 0.5 ? -1 : 1;
@@ -2399,15 +2880,15 @@ function separateActors(actors: Actor[], ballOwnerId: string | null = null) {
         if (d >= MIN_SEPARATION) continue;
         const nx = dx / d;
         const ny = dy / d;
-        // Ball handler keeps momentum — defenders get bumped off so they can't pin you.
+        // Handler keeps a bit of drive; defenders can still body up.
         let pushA = 0.5;
         let pushB = 0.5;
         if (ballOwnerId === a.id) {
-          pushA = 0.22;
-          pushB = 0.78;
+          pushA = 0.35;
+          pushB = 0.65;
         } else if (ballOwnerId === b.id) {
-          pushA = 0.78;
-          pushB = 0.22;
+          pushA = 0.65;
+          pushB = 0.35;
         }
         const overlap = MIN_SEPARATION - d;
         a.x = clamp(a.x - nx * overlap * pushA, PLAYER_R + 0.4, W - PLAYER_R - 0.4);
@@ -2418,9 +2899,8 @@ function separateActors(actors: Actor[], ballOwnerId: string | null = null) {
         const relVy = b.vy - a.vy;
         const closing = relVx * nx + relVy * ny;
         if (closing < 0) {
-          // Don't kill the handler's drive velocity as hard.
-          const dampA = ballOwnerId === a.id ? 0.2 : 0.55;
-          const dampB = ballOwnerId === b.id ? 0.2 : 0.55;
+          const dampA = ballOwnerId === a.id ? 0.32 : 0.55;
+          const dampB = ballOwnerId === b.id ? 0.32 : 0.55;
           a.vx += nx * closing * dampA;
           a.vy += ny * closing * dampA;
           b.vx -= nx * closing * dampB;
@@ -2429,78 +2909,6 @@ function separateActors(actors: Actor[], ballOwnerId: string | null = null) {
       }
     }
   }
-}
-
-/** Orange ball with classic black seams + a light highlight. */
-function drawBasketball(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  r: number,
-  spin: number,
-) {
-  const grad = ctx.createRadialGradient(
-    x - r * 0.35,
-    y - r * 0.4,
-    r * 0.08,
-    x,
-    y,
-    r,
-  );
-  grad.addColorStop(0, "#fdba74");
-  grad.addColorStop(0.45, "#f97316");
-  grad.addColorStop(0.85, "#ea580c");
-  grad.addColorStop(1, "#9a3412");
-
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, Math.PI * 2);
-  ctx.fillStyle = grad;
-  ctx.fill();
-
-  ctx.save();
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, Math.PI * 2);
-  ctx.clip();
-
-  ctx.strokeStyle = "rgba(28, 25, 23, 0.92)";
-  ctx.lineWidth = Math.max(1.4, r * 0.14);
-  ctx.lineCap = "round";
-
-  // Vertical seam
-  ctx.beginPath();
-  ctx.moveTo(x, y - r);
-  ctx.lineTo(x, y + r);
-  ctx.stroke();
-
-  // Horizontal seam
-  ctx.beginPath();
-  ctx.moveTo(x - r, y);
-  ctx.lineTo(x + r, y);
-  ctx.stroke();
-
-  // Curved side seams (spin with motion)
-  const tilt = Math.sin(spin) * 0.15;
-  ctx.beginPath();
-  ctx.ellipse(x - r * 0.15, y, r * 0.72, r * 0.95, tilt, -Math.PI * 0.55, Math.PI * 0.55);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.ellipse(x + r * 0.15, y, r * 0.72, r * 0.95, -tilt, Math.PI * 0.45, Math.PI * 1.55);
-  ctx.stroke();
-
-  ctx.restore();
-
-  // Soft rim outline
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, Math.PI * 2);
-  ctx.strokeStyle = "rgba(67, 20, 7, 0.55)";
-  ctx.lineWidth = Math.max(1, r * 0.08);
-  ctx.stroke();
-
-  // Specular speck
-  ctx.beginPath();
-  ctx.arc(x - r * 0.32, y - r * 0.38, r * 0.16, 0, Math.PI * 2);
-  ctx.fillStyle = "rgba(255, 247, 237, 0.35)";
-  ctx.fill();
 }
 
 /** Street-park hoop: padded pole, white board, bright rim, white net. */
@@ -2532,60 +2940,195 @@ function drawHoop3D(
   pulse: number,
 ) {
   const lane = 25;
-  const rim = projectCourt(lane, alongY, cam, screenW, screenH, 3.2);
-  const board = projectCourt(lane, alongY - netDir * 1.2, cam, screenW, screenH, 4.4);
-  const poleBase = projectCourt(lane, alongY - netDir * 2.2, cam, screenW, screenH, 0);
-  const poleTop = projectCourt(lane, alongY - netDir * 1.5, cam, screenW, screenH, 4.0);
-  if (!rim || !board || !poleBase || !poleTop) return;
+  // Post just outside; short nearly-horizontal arm into a court-facing board.
+  const rimAlong = alongY;
+  const boardAlong = alongY - netDir * 1.15;
+  const outsideAlong = alongY - netDir * 5.6;
+  const rimH = RIM_H;
+  const boardH = 13.0;
+  // Arm leaves the post near board height so the post stays vertical, not diagonal.
+  const poleH = boardH + 0.55;
+
+  const rim = projectCourt(lane, rimAlong, cam, screenW, screenH, rimH);
+  const poleBase = projectCourt(lane, outsideAlong, cam, screenW, screenH, 0);
+  const poleTop = projectCourt(lane, outsideAlong, cam, screenW, screenH, poleH);
+  const armEnd = projectCourt(lane, boardAlong, cam, screenW, screenH, boardH + 0.2);
+  const armBend = projectCourt(
+    lane,
+    outsideAlong + netDir * (Math.abs(boardAlong - outsideAlong) * 0.55),
+    cam,
+    screenW,
+    screenH,
+    poleH - 0.15,
+  );
+  if (!rim || !poleBase || !poleTop || !armEnd || !armBend) return;
+
+  // Court-facing backboard: plane of constant `along`, spanning lane × height.
+  const boardHalfW = 3.15;
+  const boardHalfH = 1.85;
+  const boardCorners = [
+    projectCourt(lane - boardHalfW, boardAlong, cam, screenW, screenH, boardH + boardHalfH),
+    projectCourt(lane + boardHalfW, boardAlong, cam, screenW, screenH, boardH + boardHalfH),
+    projectCourt(lane + boardHalfW, boardAlong, cam, screenW, screenH, boardH - boardHalfH),
+    projectCourt(lane - boardHalfW, boardAlong, cam, screenW, screenH, boardH - boardHalfH),
+  ];
+  const targetHalfW = boardHalfW * 0.42;
+  const targetHalfH = boardHalfH * 0.4;
+  const targetCorners = [
+    projectCourt(lane - targetHalfW, boardAlong, cam, screenW, screenH, boardH + targetHalfH * 0.15),
+    projectCourt(lane + targetHalfW, boardAlong, cam, screenW, screenH, boardH + targetHalfH * 0.15),
+    projectCourt(lane + targetHalfW, boardAlong, cam, screenW, screenH, boardH - targetHalfH * 1.05),
+    projectCourt(lane - targetHalfW, boardAlong, cam, screenW, screenH, boardH - targetHalfH * 1.05),
+  ];
+  if (boardCorners.some((p) => !p) || targetCorners.some((p) => !p)) return;
 
   const s = rim.scale;
+  const poleScale = poleBase.scale;
 
-  // Pole
-  ctx.strokeStyle = "#9ca3af";
-  ctx.lineWidth = Math.max(3, s * 0.28);
+  // Ground pad outside the court
+  ctx.fillStyle = "rgba(15,23,42,0.4)";
+  ctx.beginPath();
+  ctx.ellipse(
+    poleBase.x,
+    poleBase.y + poleScale * 0.15,
+    poleScale * 1.35,
+    poleScale * 0.45,
+    0,
+    0,
+    Math.PI * 2,
+  );
+  ctx.fill();
+  ctx.fillStyle = "#e2e8f0";
+  ctx.beginPath();
+  ctx.ellipse(
+    poleBase.x,
+    poleBase.y,
+    poleScale * 0.85,
+    poleScale * 0.32,
+    0,
+    0,
+    Math.PI * 2,
+  );
+  ctx.fill();
+
+  // Vertical post only (same alongY, height changes)
+  ctx.strokeStyle = "#e8eef5";
   ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.lineWidth = Math.max(6, poleScale * 0.7);
   ctx.beginPath();
   ctx.moveTo(poleBase.x, poleBase.y);
   ctx.lineTo(poleTop.x, poleTop.y);
   ctx.stroke();
+
+  // Padding wrap on the lower post
+  const padTop = projectCourt(lane, outsideAlong, cam, screenW, screenH, 4.2);
+  if (padTop) {
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = Math.max(9, poleScale * 1.05);
+    ctx.beginPath();
+    ctx.moveTo(poleBase.x, poleBase.y - poleScale * 0.2);
+    ctx.lineTo(padTop.x, padTop.y);
+    ctx.stroke();
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.lineWidth = Math.max(5, poleScale * 0.55);
+    ctx.beginPath();
+    ctx.moveTo(poleBase.x, poleBase.y - poleScale * 0.2);
+    ctx.lineTo(padTop.x, padTop.y);
+    ctx.stroke();
+  }
+
+  // Short arm — mostly horizontal into the board with a slight bend
+  ctx.strokeStyle = "#f8fafc";
+  ctx.lineWidth = Math.max(5, s * 0.5);
   ctx.beginPath();
   ctx.moveTo(poleTop.x, poleTop.y);
-  ctx.lineTo(board.x, board.y);
+  ctx.quadraticCurveTo(armBend.x, armBend.y, armEnd.x, armEnd.y);
   ctx.stroke();
 
-  // Backboard (billboard quad)
-  const bw = 2.8 * s;
-  const bh = 1.7 * s;
+  // Backboard facing the floor (projected quad)
+  const boardPts = boardCorners as Array<{ x: number; y: number }>;
   ctx.fillStyle = active ? "#f8fafc" : "#e2e8f0";
+  fillProjectedPoly(ctx, boardPts);
   ctx.strokeStyle = "#64748b";
-  ctx.lineWidth = Math.max(1.5, s * 0.12);
-  ctx.fillRect(board.x - bw / 2, board.y - bh / 2, bw, bh);
-  ctx.strokeRect(board.x - bw / 2, board.y - bh / 2, bw, bh);
+  ctx.lineWidth = Math.max(2, s * 0.14);
+  strokeProjectedPoly(ctx, boardPts);
   ctx.strokeStyle = active ? "#ef4444" : "#f87171";
-  ctx.strokeRect(board.x - bw * 0.22, board.y - bh * 0.18, bw * 0.44, bh * 0.42);
+  ctx.lineWidth = Math.max(2.4, s * 0.18);
+  strokeProjectedPoly(ctx, targetCorners as Array<{ x: number; y: number }>);
 
-  // Rim ellipse
-  const rimR = 0.95 * s * (active ? pulse : 1);
-  ctx.beginPath();
-  ctx.ellipse(rim.x, rim.y, rimR, rimR * 0.35, 0, 0, Math.PI * 2);
-  ctx.strokeStyle = active ? "#fb923c" : "#ea580c";
-  ctx.lineWidth = Math.max(2.4, s * 0.22);
-  ctx.stroke();
-
-  // Net
-  ctx.strokeStyle = "rgba(255,255,255,0.9)";
-  ctx.lineWidth = Math.max(1, s * 0.08);
-  const netLen = 1.4 * s;
-  for (let i = 0; i < 8; i++) {
-    const t = (i / 7) * 2 - 1;
+  // Rim brace from lower board center to ring
+  const brace = projectCourt(lane, boardAlong, cam, screenW, screenH, boardH - boardHalfH * 0.55);
+  if (brace) {
+    ctx.strokeStyle = "#ea580c";
+    ctx.lineWidth = Math.max(2.5, s * 0.28);
     ctx.beginPath();
-    ctx.moveTo(rim.x + t * rimR * 0.85, rim.y);
-    ctx.quadraticCurveTo(
-      rim.x + t * rimR * 0.45,
-      rim.y + netLen * 0.45,
-      rim.x + t * rimR * 0.28,
-      rim.y + netLen,
+    ctx.moveTo(brace.x, brace.y);
+    ctx.lineTo(rim.x, rim.y);
+    ctx.stroke();
+  }
+
+  // Rim as a horizontal court-plane circle so it faces the same way as the board.
+  const rimRadius = 1.85 * (active ? pulse : 1);
+  const rimRing: Array<{ x: number; y: number; depth: number; scale: number }> = [];
+  const rimSteps = 28;
+  for (let i = 0; i < rimSteps; i++) {
+    const a = (i / rimSteps) * Math.PI * 2;
+    // Circle in the floor plane: lane × along at constant rim height.
+    const p = projectCourt(
+      lane + Math.cos(a) * rimRadius,
+      rimAlong + Math.sin(a) * rimRadius,
+      cam,
+      screenW,
+      screenH,
+      rimH,
     );
+    if (p) rimRing.push(p);
+  }
+  if (rimRing.length >= 8) {
+    ctx.strokeStyle = active ? "#fb923c" : "#ea580c";
+    ctx.lineWidth = Math.max(3.5, s * 0.38);
+    ctx.lineJoin = "round";
+    strokeProjectedPoly(
+      ctx,
+      rimRing.map((p) => ({ x: p.x, y: p.y })),
+    );
+  }
+
+  // Net hangs down from projected rim points into the court
+  ctx.strokeStyle = "rgba(255,255,255,0.92)";
+  ctx.lineWidth = Math.max(1.2, s * 0.12);
+  const netSamples = 10;
+  for (let i = 0; i < netSamples; i++) {
+    const a = (i / netSamples) * Math.PI * 2;
+    const top = projectCourt(
+      lane + Math.cos(a) * rimRadius * 0.92,
+      rimAlong + Math.sin(a) * rimRadius * 0.92,
+      cam,
+      screenW,
+      screenH,
+      rimH,
+    );
+    const mid = projectCourt(
+      lane + Math.cos(a) * rimRadius * 0.45,
+      rimAlong + Math.sin(a) * rimRadius * 0.45 + netDir * 0.35,
+      cam,
+      screenW,
+      screenH,
+      rimH - 1.1,
+    );
+    const bot = projectCourt(
+      lane + Math.cos(a) * rimRadius * 0.22,
+      rimAlong + Math.sin(a) * rimRadius * 0.22 + netDir * 0.7,
+      cam,
+      screenW,
+      screenH,
+      rimH - 2.4,
+    );
+    if (!top || !mid || !bot) continue;
+    ctx.beginPath();
+    ctx.moveTo(top.x, top.y);
+    ctx.quadraticCurveTo(mid.x, mid.y, bot.x, bot.y);
     ctx.stroke();
   }
 }
@@ -2743,25 +3286,61 @@ function drawCourt(
     strokeProjectedPoly(ctx, poly);
   }
 
-  // 3pt arcs (sampled)
+  // 3pt arcs + short corner rails (sampled)
   for (const [cy, flip] of [
     [4, 1],
     [H - 4, -1],
   ] as const) {
+    const r = THREE_POINT_R;
+    // Corner rails where the arc would leave the sideline.
+    const cornerX = Math.min(W / 2 - 0.8, Math.sqrt(Math.max(0.5, r * r - 3.2 * 3.2)));
+    const railEndY = cy + flip * 3.2;
+    const leftRail = projectGroundPoly(
+      [
+        [25 - cornerX, cy],
+        [25 - cornerX, railEndY],
+      ],
+      cam,
+      cssW,
+      cssH,
+    );
+    const rightRail = projectGroundPoly(
+      [
+        [25 + cornerX, cy],
+        [25 + cornerX, railEndY],
+      ],
+      cam,
+      cssW,
+      cssH,
+    );
+    ctx.strokeStyle = "rgba(255,255,255,0.82)";
+    ctx.lineWidth = 2.2;
+    if (leftRail && leftRail.length >= 2) {
+      strokeProjectedLine(ctx, leftRail[0]!, leftRail[1]!);
+    }
+    if (rightRail && rightRail.length >= 2) {
+      strokeProjectedLine(ctx, rightRail[0]!, rightRail[1]!);
+    }
+
     ctx.beginPath();
     let on = false;
-    for (let i = 0; i <= 32; i++) {
-      const t = i / 32;
-      const ang = flip > 0 ? Math.PI * 0.12 + t * (Math.PI - 0.24) : Math.PI + 0.12 + t * (Math.PI - 0.24);
-      const p = projectCourt(25 + Math.cos(ang) * 16, cy + Math.sin(ang) * 16, cam, cssW, cssH);
+    for (let i = 0; i <= 40; i++) {
+      const t = i / 40;
+      const ang =
+        flip > 0
+          ? Math.PI * 0.08 + t * (Math.PI - 0.16)
+          : Math.PI + 0.08 + t * (Math.PI - 0.16);
+      const px = 25 + Math.cos(ang) * r;
+      const py = cy + Math.sin(ang) * r;
+      // Keep the arc inside the sidelines; corners use the rails above.
+      if (px < 25 - cornerX || px > 25 + cornerX) continue;
+      const p = projectCourt(px, py, cam, cssW, cssH);
       if (!p) continue;
       if (!on) {
         ctx.moveTo(p.x, p.y);
         on = true;
       } else ctx.lineTo(p.x, p.y);
     }
-    ctx.strokeStyle = "rgba(255,255,255,0.8)";
-    ctx.lineWidth = 2;
     ctx.stroke();
   }
 
@@ -2841,7 +3420,15 @@ function drawCourt(
   // Depth-sort players + ball for true 3D occlusion
   type DrawItem =
     | { kind: "actor"; a: Actor; p: NonNullable<ReturnType<typeof projectCourt>> }
-    | { kind: "ball"; p: NonNullable<ReturnType<typeof projectCourt>>; r: number; spin: number };
+    | {
+        kind: "ball";
+        p: NonNullable<ReturnType<typeof projectCourt>>;
+        r: number;
+        spin: number;
+        lift: number | null;
+        gx: number;
+        gy: number;
+      };
 
   const items: DrawItem[] = [];
   for (const a of state.actors) {
@@ -2851,16 +3438,31 @@ function drawCourt(
     items.push({ kind: "actor", a, p });
   }
   {
-    const ballH = state.ball.inAir ? 3.4 : state.ball.loose ? 0.9 : 1.1;
-    const p = projectCourt(state.ball.x, state.ball.y, cam, cssW, cssH, ballH);
-    if (p) {
-      const ballScale = state.ball.inAir ? 1.18 : state.ball.loose ? 1.1 : 1;
-      items.push({
-        kind: "ball",
-        p,
-        r: BALL_R * p.scale * 0.55 * ballScale,
-        spin: state.ball.inAir || state.ball.loose ? now / 140 : now / 400,
-      });
+    // Possessed ball is drawn inside the handler sprite (hand over ball).
+    // Only loose / shot balls are separate depth-sorted props.
+    const freeBall = state.ball.loose || state.ball.inAir || !state.ball.ownerId;
+    if (freeBall) {
+      const ballH = state.ball.inAir
+        ? shotBallHeight(state.ball)
+        : 0.9;
+      const p = projectCourt(state.ball.x, state.ball.y, cam, cssW, cssH, ballH);
+      if (p) {
+        // Slightly bigger at the apex so the arc pops.
+        const arcBoost =
+          state.ball.inAir && state.ball.releaseDistance
+            ? 1 + Math.sin(clamp(1 - dist(state.ball.x, state.ball.y, 25, state.ball.targetBasket === "opp" ? 4 : H - 4) / Math.max(6, state.ball.releaseDistance), 0, 1) * Math.PI) * 0.12
+            : 1;
+        const ballScale = (state.ball.inAir ? 1.12 : 1.08) * arcBoost;
+        items.push({
+          kind: "ball",
+          p,
+          r: BALL_R * p.scale * 0.55 * ballScale,
+          spin: now / 140,
+          lift: null,
+          gx: state.ball.x,
+          gy: state.ball.y,
+        });
+      }
     }
   }
   items.sort((a, b) => b.p.depth - a.p.depth);
@@ -2878,10 +3480,47 @@ function drawCourt(
       (state.ball.inAir && state.ball.shooterId === a.id) ||
       (now < state.meter.holdUntil && state.ball.shooterId === a.id);
     const pose: SpritePose = releasing ? "shoot" : speed > 2.2 ? "run" : "idle";
+    const handling =
+      state.ball.ownerId === a.id && !state.ball.loose && !state.ball.inAir;
+    let ballVisual: {
+      x: number;
+      y: number;
+      r: number;
+      spin: number;
+      lift: number;
+      groundX: number;
+      groundY: number;
+      handSide: -1 | 1;
+    } | null = null;
+    if (handling) {
+      const lift = dribbleLift(now);
+      const bp = projectCourt(
+        state.ball.x,
+        state.ball.y,
+        cam,
+        cssW,
+        cssH,
+        dribbleBallHeight(now),
+      );
+      const ground = projectCourt(state.ball.x, state.ball.y, cam, cssW, cssH, 0);
+      if (bp) {
+        const bounceSquash = 1 - (1 - lift) * 0.14;
+        ballVisual = {
+          x: bp.x - p.x,
+          y: bp.y - p.y,
+          r: BALL_R * bp.scale * 0.55 * bounceSquash,
+          spin: now / 280,
+          lift,
+          groundX: ground ? ground.x - p.x : bp.x - p.x,
+          groundY: ground ? ground.y - p.y : bp.y - p.y + 12,
+          handSide: state.ball.dribbleHand,
+        };
+      }
+    }
     drawCourtCallSprite(ctx, {
       x: p.x,
       y: p.y,
-      scale: p.scale * 0.9,
+      scale: p.scale * 0.98,
       dna: a.dna,
       jersey: youSide ? "#f59e0b" : "#f8fafc",
       jerseyDark: youSide ? "#b45309" : "#cbd5e1",
@@ -2898,6 +3537,7 @@ function drawCourt(
       pose,
       faceLive: a.faceLive,
       volumetric: true,
+      ballVisual,
     });
   }
 
@@ -2922,7 +3562,8 @@ function drawCourt(
   }
 
   if (now < state.scorePulseUntil) {
-    const t = (state.scorePulseUntil - now) / 900;
+    const pulseLen = state.callout ? 1400 : 900;
+    const t = (state.scorePulseUntil - now) / pulseLen;
     ctx.globalAlpha = clamp(t, 0, 0.75);
     ctx.fillStyle =
       state.lastScorer === "you"
@@ -2930,5 +3571,72 @@ function drawCourt(
         : "rgba(59,130,246,0.35)";
     ctx.fillRect(0, cssH * 0.35, cssW, cssH * 0.2);
     ctx.globalAlpha = 1;
+  }
+
+  // Huge make callout — screen-space, ghosted like broadcast / arcade games.
+  if (state.callout && now < state.callout.until) {
+    const c = state.callout;
+    const dur = Math.max(1, c.until - c.startedAt);
+    const u = clamp((now - c.startedAt) / dur, 0, 1);
+    // Pop in hard, settle, then fade out.
+    let scale: number;
+    let alpha: number;
+    if (u < 0.12) {
+      const k = u / 0.12;
+      scale = 2.6 - k * 1.35;
+      alpha = k;
+    } else if (u < 0.28) {
+      const k = (u - 0.12) / 0.16;
+      scale = 1.25 - k * 0.18;
+      alpha = 1;
+    } else if (u < 0.72) {
+      scale = 1.07 + Math.sin(now / 55) * 0.025;
+      alpha = 1;
+    } else {
+      const k = (u - 0.72) / 0.28;
+      scale = 1.05 + k * 0.35;
+      alpha = 1 - k;
+    }
+    const shake =
+      u < 0.35 ? Math.sin(now / 18) * (8 * (1 - u / 0.35)) : Math.sin(now / 40) * 1.5;
+    const cx = cssW * 0.5 + shake;
+    const cy = cssH * 0.42;
+    const fontPx = Math.max(42, Math.min(cssW * 0.14, cssH * 0.16)) * scale;
+
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `900 italic ${fontPx}px "Arial Black", "Impact", system-ui, sans-serif`;
+
+    // Motion-ghost trail (offset silhouettes behind the white hit).
+    const ghosts = [
+      { dx: -fontPx * 0.14, dy: fontPx * 0.04, a: 0.18 },
+      { dx: -fontPx * 0.08, dy: fontPx * 0.02, a: 0.28 },
+      { dx: fontPx * 0.1, dy: -fontPx * 0.03, a: 0.16 },
+    ];
+    for (const g of ghosts) {
+      ctx.globalAlpha = alpha * g.a;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(c.text, cx + g.dx, cy + g.dy);
+    }
+
+    // Soft dark outline so it pops on bright wood.
+    ctx.globalAlpha = alpha * 0.55;
+    ctx.strokeStyle = "rgba(0,0,0,0.65)";
+    ctx.lineWidth = Math.max(4, fontPx * 0.06);
+    ctx.lineJoin = "round";
+    ctx.strokeText(c.text, cx, cy);
+
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(c.text, cx, cy);
+
+    // Hot speck highlight on the lead letter area.
+    ctx.globalAlpha = alpha * 0.35;
+    ctx.fillStyle = "#ffedd5";
+    ctx.fillText(c.text, cx - fontPx * 0.015, cy - fontPx * 0.02);
+    ctx.restore();
+  } else if (state.callout && now >= state.callout.until) {
+    state.callout = null;
   }
 }

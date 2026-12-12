@@ -18,7 +18,8 @@ export function SiteFooter() {
         </Link>
       </nav>
       <p className="mx-auto mt-3 max-w-lg text-[11px] leading-relaxed text-[var(--muted)]/70">
-        Free basketball minigames. Ads may appear on the home page only.
+        Four free basketball minigames—Undefeated, Detective, Superstar Studio,
+        and Court Call. Ads may appear on the home page only.
       </p>
     </footer>
   );

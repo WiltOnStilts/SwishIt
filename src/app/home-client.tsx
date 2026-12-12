@@ -43,14 +43,15 @@ export default function HomeClient() {
             />
           </h1>
           <p className="mt-1 text-xs font-bold text-[var(--orange-hot)] sm:text-sm">
-            Free daily basketball minigames
+            Four free basketball minigames
           </p>
         </header>
 
         <p className="animate-rise mt-6 text-center text-sm leading-relaxed text-[var(--muted)]">
-          SwishIt is a free collection of original basketball puzzles and
-          drafting games. Pick a mode below, learn the rules in a few seconds,
-          and play right in your browser—no account required.
+          SwishIt is home to four free basketball minigames—Undefeated,
+          Detective, Superstar Studio, and Court Call. Pick a mode below, learn
+          the rules in a few seconds, and play right in your browser—no account
+          required.
         </p>
 
         <div className="mt-8 flex flex-col gap-4">
@@ -128,7 +129,7 @@ export default function HomeClient() {
 
         <section className="mt-10 space-y-4 text-left text-sm leading-relaxed text-[var(--muted)]">
           <h2 className="font-[family-name:var(--font-display)] text-3xl tracking-wide text-[var(--orange-hot)]">
-            What you can play
+            All four minigames
           </h2>
           <p>
             <span className="font-bold text-[var(--ink)]">Undefeated</span> is a
