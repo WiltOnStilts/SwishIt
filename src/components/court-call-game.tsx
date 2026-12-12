@@ -8,6 +8,7 @@ import {
   defenseRating,
   difficultyTuning,
   finishingRating,
+  handlingRating,
   meterGrade,
   meterZones,
   passRating,
@@ -36,6 +37,21 @@ import {
 
 type Side = "you" | "opp";
 
+/** Committed half-court offense jobs — held for seconds, not frame-jitter. */
+type OffenseRole =
+  | "none"
+  | "bring"
+  | "drive"
+  | "hold"
+  | "cut"
+  | "screen"
+  | "roll"
+  | "spot"
+  | "clear"
+  | "flare"
+  | "post"
+  | "crash";
+
 type Actor = {
   id: string;
   side: Side;
@@ -58,16 +74,29 @@ type Actor = {
   speed: number;
   defense: number;
   pass: number;
+  /** Ball security / dribble craft (0–99). */
+  handling: number;
   /** Smooth live face morph — eased toward action targets each frame. */
   faceLive: FaceLive;
+  /** Off-ball / on-ball offense commitment. */
+  offenseRole: OffenseRole;
+  /** When the current role expires (performance.now). */
+  offenseUntil: number;
+  /** Stable destination for the current role. */
+  offenseTx: number;
+  offenseTy: number;
 };
 
 /** Must be this close (centers) to steal from a handler. */
-const STEAL_REACH = 2.45;
+const STEAL_REACH = 4.05;
 /** Must be this close to the loose ball to board on button press. */
 const REBOUND_REACH = 2.35;
 /** Contested block while the shot is up. */
-const BLOCK_REACH = 2.55;
+const BLOCK_REACH = 3.45;
+/** On-ball defender stops closing once inside this gap (stops shove/shuffle). */
+const GUARD_HOLD_DIST = 3.35;
+/** Off-ball man defense hold distance. */
+const OFFBALL_HOLD_DIST = 3.05;
 /** Sim-time for every shot to reach the rim — same length near or deep. */
 const SHOT_FLIGHT_SEC = 0.85;
 const SHOT_HIT_RADIUS = 2.15;
@@ -145,6 +174,8 @@ type ScoreCallout = {
   text: string;
   startedAt: number;
   until: number;
+  /** Main fill — white for makes/D, red for shot-clock violations. */
+  color?: string;
 };
 
 type GameState = {
@@ -207,6 +238,8 @@ const SLOTS: CourtPos[] = ["PG", "SG", "SF", "PF", "C"];
 const MIN_SEPARATION = PLAYER_R * 2 + PLAYER_GAP;
 /** Settle window after a fresh possession before CPU can shoot. */
 const POSSESSION_SETTLE_MS = 1100;
+/** Extra settle after the CPU catches an inbound — no instant rim runs. */
+const OPP_INBOUND_SETTLE_MS = 2400;
 /** Beyond this rim distance the CPU never shoots (logo heaves). */
 const CPU_MAX_SHOT_DIST = 26;
 /** Half-court line — used for bring-up / frontcourt gates. */
@@ -216,34 +249,119 @@ const THREE_POINT_R = 22;
 /** Release distance at or beyond this counts as a three. */
 const THREE_POINT_DIST = 21.2;
 
+/** Multiline phrases (\n) so long calls stay on-screen. */
 const THREE_CALLOUTS = [
   "MONEY!",
-  "THREE BALL!",
-  "FROM DOWNTOWN!",
+  "THREE\nBALL!",
+  "FROM\nDOWNTOWN!",
   "SPLASH!",
   "BANG!",
-  "DRAIN IT!",
-  "IT'S GOOD!",
-  "FROM DEEP!",
-  "NOTHING BUT NET!",
-  "BOMBS AWAY!",
+  "DRAIN\nIT!",
+  "IT'S\nGOOD!",
+  "FROM\nDEEP!",
+  "NOTHING\nBUT NET!",
+  "BOMBS\nAWAY!",
+];
+
+/** Block-only — never use on steals. */
+const BLOCK_CALLOUTS = [
+  "REJECTED!",
+  "SENT\nBACK!",
+  "SWATTED!",
+  "STUFFED!",
+  "DENIED!",
+  "DEFLECTED!",
+  "NOPE!",
+  "GOT\nEM!",
+];
+
+/** Steal-only — never use REJECTED / block swats. */
+const STEAL_CALLOUTS = [
+  "PICKED\nOFF!",
+  "STRIPPED!",
+  "TAKEAWAY!",
+  "PICKED!",
+  "DEFLECTED!",
+  "GOT\nEM!",
+  "NOPE!",
+  "STOLEN!",
 ];
 
 let threeCalloutCursor = 0;
+let blockCalloutCursor = 0;
+let stealCalloutCursor = 0;
 
 function nextThreeCallout(): string {
   const text = THREE_CALLOUTS[threeCalloutCursor % THREE_CALLOUTS.length]!;
-  // Advance irregularly so the same phrase doesn't loop every make.
   threeCalloutCursor += 1 + Math.floor(Math.random() * 2);
   return text;
 }
 
-function triggerCallout(state: GameState, text: string, now: number, ms = 1600) {
-  state.callout = { text, startedAt: now, until: now + ms };
+function nextBlockCallout(): string {
+  const text = BLOCK_CALLOUTS[blockCalloutCursor % BLOCK_CALLOUTS.length]!;
+  blockCalloutCursor += 1 + Math.floor(Math.random() * 2);
+  return text;
+}
+
+function nextStealCallout(): string {
+  const text = STEAL_CALLOUTS[stealCalloutCursor % STEAL_CALLOUTS.length]!;
+  stealCalloutCursor += 1 + Math.floor(Math.random() * 2);
+  return text;
+}
+
+function triggerCallout(
+  state: GameState,
+  text: string,
+  now: number,
+  ms = 1600,
+  color = "#ffffff",
+) {
+  state.callout = { text, startedAt: now, until: now + ms, color };
+}
+
+function triggerDefenseCallout(
+  state: GameState,
+  now: number,
+  kind: "steal" | "block",
+) {
+  const text = kind === "block" ? nextBlockCallout() : nextStealCallout();
+  triggerCallout(state, text, now, 1400);
 }
 
 function markPossession(state: GameState, now: number, settleMs = POSSESSION_SETTLE_MS) {
   state.possessionReadyAt = now + settleMs;
+  clearOffenseIntents(state);
+}
+
+function clearOffenseIntents(state: GameState) {
+  for (const a of state.actors) {
+    a.offenseRole = "none";
+    a.offenseUntil = 0;
+  }
+}
+
+function setOffenseIntent(
+  a: Actor,
+  role: OffenseRole,
+  x: number,
+  y: number,
+  now: number,
+  holdMs: number,
+) {
+  a.offenseRole = role;
+  a.offenseTx = clamp(x, 4, W - 4);
+  a.offenseTy = clamp(y, 4, H - 4);
+  a.offenseUntil = now + holdMs;
+}
+
+function teamOffenseRoles(state: GameState, side: Side) {
+  const mates = state.actors.filter((p) => p.side === side);
+  return {
+    mates,
+    screener: mates.find((p) => p.offenseRole === "screen") ?? null,
+    cutter: mates.find((p) => p.offenseRole === "cut") ?? null,
+    roller: mates.find((p) => p.offenseRole === "roll") ?? null,
+  };
 }
 
 function isThreePointer(distance: number): boolean {
@@ -340,7 +458,12 @@ function makeActors(you: CourtSquad, opp: CourtSquad): Actor[] {
       speed: speedRating(yp),
       defense: defenseRating(yp),
       pass: passRating(yp),
+      handling: handlingRating(yp),
       faceLive: { ...restingFaceLive(youDna.expression) },
+      offenseRole: "none",
+      offenseUntil: 0,
+      offenseTx: yx,
+      offenseTy: yy,
     });
     out.push({
       id: `opp-${slot}`,
@@ -360,19 +483,24 @@ function makeActors(you: CourtSquad, opp: CourtSquad): Actor[] {
       speed: speedRating(op),
       defense: defenseRating(op),
       pass: passRating(op),
+      handling: handlingRating(op),
       faceLive: { ...restingFaceLive(oppDna.expression) },
+      offenseRole: "none",
+      offenseUntil: 0,
+      offenseTx: ox,
+      offenseTy: oy,
     });
   }
   return out;
 }
 
-/** 0.68 (slow big) → ~1.23 (elite guard). */
+/** ~0.60 (slow big) → ~1.35 (elite guard). */
 function speedFactor(a: Actor): number {
-  return 0.68 + (a.speed / 99) * 0.55;
+  return 0.6 + (a.speed / 99) * 0.75;
 }
 
 function maxSpeedFor(a: Actor): number {
-  return 9.2 + (a.speed / 99) * 10.5;
+  return 7.8 + (a.speed / 99) * 14.2;
 }
 
 function clampActorSpeed(a: Actor) {
@@ -688,7 +816,8 @@ function shotClockViolation(state: GameState, violator: Side, now: number) {
   );
   const hoopY = violator === "you" ? 4 : H - 4;
   burstFx(state, 25, hoopY, "#9ca3af", 12);
-  burstText(state, 25, hoopY + (violator === "you" ? 8 : -8), "VIOLATION", "#f87171");
+  // Same huge arcade callout as steals/blocks — red, not a paint sticker.
+  triggerCallout(state, "SHOT CLOCK\nVIOLATION!", now, 1600, "#f87171");
 }
 
 /** Spots players run toward during the post-score inbound (no teleports). */
@@ -948,7 +1077,7 @@ export function CourtCallGame({
   const stickRef = useRef({ active: false, nx: 0, ny: 0 });
   const keysRef = useRef(new Set<string>());
   const actionQueue = useRef<
-    Array<"shoot" | "pass" | "steal" | "block" | "rebound">
+    Array<"shoot" | "pass" | "steal" | "block" | "rebound" | "contest">
   >([]);
   const difficultyRef = useRef<CourtDifficulty>("normal");
   const [difficulty, setDifficulty] = useState<CourtDifficulty>("normal");
@@ -962,6 +1091,8 @@ export function CourtCallGame({
     quarter: 1,
     quarterClock: QUARTER_SEC,
     shotClock: SHOT_CLOCK_SEC,
+    /** Human inbound confirm prompt while offense owns the baseline. */
+    inboundPrompt: null as null | "inbound" | "receive",
   });
   const [isTouch, setIsTouch] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -974,11 +1105,12 @@ export function CourtCallGame({
   }, [difficulty]);
 
   useEffect(() => {
-    const touchMq = window.matchMedia("(pointer: coarse)");
-    const sync = () => setIsTouch(touchMq.matches);
+    // Joystick pad only for real touch / stylus — desktop always keeps key hints.
+    const coarseMq = window.matchMedia("(pointer: coarse)");
+    const sync = () => setIsTouch(coarseMq.matches);
     sync();
-    touchMq.addEventListener("change", sync);
-    return () => touchMq.removeEventListener("change", sync);
+    coarseMq.addEventListener("change", sync);
+    return () => coarseMq.removeEventListener("change", sync);
   }, []);
 
   useEffect(() => {
@@ -996,6 +1128,7 @@ export function CourtCallGame({
       quarter: 1,
       quarterClock: QUARTER_SEC,
       shotClock: SHOT_CLOCK_SEC,
+      inboundPrompt: null,
     });
   }, [you, opp, lockSlot]);
 
@@ -1010,7 +1143,9 @@ export function CourtCallGame({
     burstText(state, 25, state.ball.y - 4, "TIP OFF", "#fff7ed");
   }
 
-  function queueAction(a: "shoot" | "pass" | "steal" | "block" | "rebound") {
+  function queueAction(
+    a: "shoot" | "pass" | "steal" | "block" | "rebound" | "contest",
+  ) {
     actionQueue.current.push(a);
   }
 
@@ -1029,8 +1164,8 @@ export function CourtCallGame({
       if (e.code === "Space") keysRef.current.add(" ");
       if (k === " " || e.code === "Space") queueAction("shoot");
       if (k === "k" || k === "e") queueAction("pass");
-      if (k === "g") queueAction("steal");
-      if (k === "f") queueAction("block");
+      // F / G both do context steal-or-block.
+      if (k === "g" || k === "f") queueAction("contest");
       if (k === "h") queueAction("rebound");
     };
     const onKeyUp = (e: KeyboardEvent) => {
@@ -1131,6 +1266,12 @@ export function CourtCallGame({
       setHud((prev) => {
         const meterVisible =
           state.meter.active || now < state.meter.holdUntil;
+        const ib = state.inbound;
+        let inboundPrompt: null | "inbound" | "receive" = null;
+        if (ib && ib.receiving === "you" && !ib.userConfirmed) {
+          if (ib.fromId === state.controlId) inboundPrompt = "inbound";
+          else if (ib.toId === state.controlId) inboundPrompt = "receive";
+        }
         const next = {
           you: state.youScore,
           opp: state.oppScore,
@@ -1147,6 +1288,7 @@ export function CourtCallGame({
           quarter: state.quarter,
           quarterClock: state.quarterClock,
           shotClock: state.shotClock,
+          inboundPrompt,
         };
         if (
           prev.you === next.you &&
@@ -1160,7 +1302,8 @@ export function CourtCallGame({
           prev.slowMo === next.slowMo &&
           prev.quarter === next.quarter &&
           prev.quarterClock === next.quarterClock &&
-          prev.shotClock === next.shotClock
+          prev.shotClock === next.shotClock &&
+          prev.inboundPrompt === next.inboundPrompt
         ) {
           return prev;
         }
@@ -1268,10 +1411,29 @@ export function CourtCallGame({
           </p>
         ) : null}
 
-        {hud.msg && !intro ? (
+        {hud.msg && !intro && !hud.inboundPrompt ? (
           <p className="pointer-events-none absolute left-1/2 top-14 z-10 -translate-x-1/2 rounded-full border border-[var(--orange)]/40 bg-black/75 px-4 py-1.5 text-xs font-bold uppercase tracking-[0.14em] text-[var(--orange-hot)] shadow-[0_0_20px_rgba(249,115,22,0.35)]">
             {hud.msg}
           </p>
+        ) : null}
+
+        {/* Mobile inbound / receive — large tap target over mid-court. */}
+        {hud.inboundPrompt && !intro && !hud.over ? (
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              queueAction("shoot");
+            }}
+            className="absolute left-1/2 top-[42%] z-30 flex min-h-14 w-[min(78%,18rem)] -translate-x-1/2 -translate-y-1/2 flex-col items-center justify-center gap-0.5 rounded-2xl border-2 border-[var(--orange)] bg-black/80 px-5 py-3 shadow-[0_0_28px_rgba(249,115,22,0.45)] backdrop-blur-sm active:scale-[0.98] active:bg-[var(--orange)]/30"
+          >
+            <span className="font-[family-name:var(--font-display)] text-2xl tracking-wide text-[var(--orange-hot)]">
+              {hud.inboundPrompt === "inbound" ? "Inbound" : "Receive"}
+            </span>
+            <span className="text-[10px] font-bold uppercase tracking-[0.16em] text-[var(--muted)]">
+              {isTouch ? "Tap to continue" : "Tap or press Space"}
+            </span>
+          </button>
         ) : null}
 
         {hud.over ? (
@@ -1326,26 +1488,63 @@ export function CourtCallGame({
             </button>
 
             {isTouch ? (
-              <div className="absolute inset-x-0 bottom-0 z-20 flex items-end justify-between gap-4 px-[max(1.75rem,env(safe-area-inset-left)+1.25rem)] pb-[max(0.65rem,env(safe-area-inset-bottom))] pr-[max(1.25rem,env(safe-area-inset-right)+0.75rem)] pt-2">
+              <div className="absolute inset-x-0 bottom-0 z-20 flex items-end justify-between gap-3 px-[max(0.85rem,env(safe-area-inset-left)+0.55rem)] pb-[max(0.75rem,env(safe-area-inset-bottom))] pr-[max(0.85rem,env(safe-area-inset-right)+0.55rem)] pt-2">
                 <Joystick
                   visible
                   onChange={(nx, ny, active) => {
                     stickRef.current = { active, nx, ny };
                   }}
                 />
-                <div className="flex max-w-[min(100%,22rem)] flex-1 items-center justify-evenly gap-2 pl-2">
-                  <ActionBtn label="Steal" onPress={() => queueAction("steal")} />
-                  <ActionBtn label="Block" onPress={() => queueAction("block")} />
-                  <ActionBtn label="Board" onPress={() => queueAction("rebound")} />
-                  <ActionBtn label="Shoot" onPress={() => queueAction("shoot")} />
-                  <ActionBtn label="Pass" onPress={() => queueAction("pass")} />
+                <div className="grid grid-cols-2 gap-3 pb-0.5">
+                  <ActionBtn
+                    label={"Steal\n/Block"}
+                    onPress={() => queueAction("contest")}
+                  />
+                  <ActionBtn
+                    label="Board"
+                    onPress={() => queueAction("rebound")}
+                  />
+                  <ActionBtn
+                    label="Shoot"
+                    emphasize
+                    onPress={() => queueAction("shoot")}
+                  />
+                  <ActionBtn
+                    label="Pass"
+                    onPress={() => queueAction("pass")}
+                  />
                 </div>
               </div>
             ) : (
-              <p className="pointer-events-none absolute bottom-2 left-1/2 z-20 w-[min(100%,36rem)] -translate-x-1/2 px-3 text-center text-[10px] text-[var(--muted)] drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)]">
-                Arrows/WASD move · Space shoot/inbound · K pass · F block · G
-                steal · H board · {COURT_DIFFICULTY_LABELS[difficulty]}
-              </p>
+              <div className="absolute inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2 px-3 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+                <div className="flex items-end justify-center gap-3">
+                  <ActionBtn
+                    label={"Steal\n/Block"}
+                    hotkey="F / G"
+                    onPress={() => queueAction("contest")}
+                  />
+                  <ActionBtn
+                    label="Board"
+                    hotkey="H"
+                    onPress={() => queueAction("rebound")}
+                  />
+                  <ActionBtn
+                    label="Shoot"
+                    hotkey="Space"
+                    emphasize
+                    onPress={() => queueAction("shoot")}
+                  />
+                  <ActionBtn
+                    label="Pass"
+                    hotkey="K"
+                    onPress={() => queueAction("pass")}
+                  />
+                </div>
+                <p className="pointer-events-none rounded-full border border-white/15 bg-black/65 px-3 py-1 text-center text-[11px] font-semibold text-[#fdba74] drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)]">
+                  Move: WASD / arrows · Inbound also uses Space ·{" "}
+                  {COURT_DIFFICULTY_LABELS[difficulty]}
+                </p>
+              </div>
             )}
           </>
         ) : !intro ? (
@@ -1460,25 +1659,38 @@ function ShotMeter({
 
 function ActionBtn({
   label,
-  sub,
+  hotkey,
+  emphasize,
   onPress,
 }: {
   label: string;
-  sub?: string;
+  /** Desktop key hint shown under the button. */
+  hotkey?: string;
+  emphasize?: boolean;
   onPress: () => void;
 }) {
   return (
-    <button
-      type="button"
-      onPointerDown={(e) => {
-        e.preventDefault();
-        onPress();
-      }}
-      className="flex h-10 w-10 shrink-0 flex-col items-center justify-center rounded-full border border-[var(--orange)]/70 bg-black/55 text-[7px] font-bold uppercase leading-tight tracking-wide text-[var(--ink)] active:bg-[var(--orange)]/40 sm:h-11 sm:w-11 sm:text-[8px]"
-    >
-      <span>{label}</span>
-      {sub ? <span className="text-[8px] text-[var(--muted)]">{sub}</span> : null}
-    </button>
+    <div className="flex flex-col items-center gap-1">
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.preventDefault();
+          onPress();
+        }}
+        className={`flex h-14 w-14 shrink-0 flex-col items-center justify-center rounded-full border text-[10px] font-bold uppercase leading-[1.05] tracking-wide text-[var(--ink)] active:scale-95 ${
+          emphasize
+            ? "border-[var(--orange)] bg-[var(--orange)]/35 active:bg-[var(--orange)]/55"
+            : "border-[var(--orange)]/75 bg-black/60 active:bg-[var(--orange)]/40"
+        }`}
+      >
+        <span className="whitespace-pre-line px-1 text-center">{label}</span>
+      </button>
+      {hotkey ? (
+        <span className="rounded border border-[var(--orange)]/50 bg-black/70 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.12em] text-[var(--orange-hot)]">
+          {hotkey}
+        </span>
+      ) : null}
+    </div>
   );
 }
 
@@ -1502,7 +1714,8 @@ function Joystick({
     const cy = rect.top + rect.height / 2;
     let dx = clientX - cx;
     let dy = clientY - cy;
-    const max = rect.width * 0.38;
+    // Keep the knob clearly inside the ring so the dead-center rest reads cleanly.
+    const max = rect.width * 0.32;
     const m = Math.hypot(dx, dy);
     if (m > max) {
       dx = (dx / m) * max;
@@ -1512,11 +1725,17 @@ function Joystick({
     onChange(dx / max, dy / max, active);
   };
 
+  const end = () => {
+    setKnob({ x: 0, y: 0 });
+    onChange(0, 0, false);
+  };
+
   return (
     <div
       ref={baseRef}
-      className="relative z-10 h-[4.25rem] w-[4.25rem] shrink-0 touch-none rounded-full border border-[var(--line)] bg-black/45 sm:h-20 sm:w-20"
+      className="relative z-10 flex h-[5.75rem] w-[5.75rem] shrink-0 touch-none items-center justify-center rounded-full border-2 border-[var(--line)] bg-black/55 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)] sm:h-24 sm:w-24"
       onPointerDown={(e) => {
+        e.preventDefault();
         e.currentTarget.setPointerCapture(e.pointerId);
         update(e.clientX, e.clientY, true);
       }}
@@ -1526,17 +1745,16 @@ function Joystick({
       }}
       onPointerUp={(e) => {
         e.currentTarget.releasePointerCapture(e.pointerId);
-        setKnob({ x: 0, y: 0 });
-        onChange(0, 0, false);
+        end();
       }}
-      onPointerCancel={() => {
-        setKnob({ x: 0, y: 0 });
-        onChange(0, 0, false);
-      }}
+      onPointerCancel={end}
     >
+      {/* Dead-center nest so the rest position is unambiguous */}
+      <div className="pointer-events-none absolute h-12 w-12 rounded-full border border-white/20 bg-white/5" />
+      {/* Knob translates from true center — no competing absolute/translate math */}
       <div
-        className="pointer-events-none absolute left-1/2 top-1/2 h-12 w-12 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--orange)]/55"
-        style={{ transform: `translate(calc(-50% + ${knob.x}px), calc(-50% + ${knob.y}px))` }}
+        className="pointer-events-none relative z-10 h-12 w-12 rounded-full bg-[var(--orange)]/75 shadow-[0_0_14px_rgba(249,115,22,0.5)]"
+        style={{ transform: `translate(${knob.x}px, ${knob.y}px)` }}
       />
     </div>
   );
@@ -1574,16 +1792,22 @@ function stepInbound(state: GameState, now: number) {
 
     if (needsConfirm && !ib.userConfirmed) {
       state.message = humanIsFrom
-        ? "Press Space to inbound"
-        : "Press Space to receive the inbound";
+        ? "Tap Inbound or press Space"
+        : "Tap Receive or press Space";
       state.messageUntil = Math.max(state.messageUntil, now + 600);
-      // Stay ready OOB; don't arm the pass until Space.
+      // Stay ready OOB; don't arm the pass until confirm.
       return;
     }
 
     if (atOob) {
       // Solo inbound: no pass — just put the ball in play on the floor.
       if (from.id === to.id) {
+        // Opp 1v1 still needs a beat before they can attack.
+        if (!humanOffense && now - ib.startedAt < 1600) {
+          state.message = "Inbound coming";
+          state.messageUntil = Math.max(state.messageUntil, now + 400);
+          return;
+        }
         state.ball.ownerId = to.id;
         state.ball.inAir = false;
         state.ball.loose = false;
@@ -1591,16 +1815,26 @@ function stepInbound(state: GameState, now: number) {
         state.ball.y = clamp(ib.floorY, PLAYER_R + 0.4, H - PLAYER_R - 0.4);
         to.y = state.ball.y;
         state.inbound = null;
-        markPossession(state, now);
+        markPossession(
+          state,
+          now,
+          humanOffense ? POSSESSION_SETTLE_MS : OPP_INBOUND_SETTLE_MS,
+        );
         state.message = to.side === "you" ? "Your ball — bring it up" : "Opp ball";
         state.messageUntil = now + 1100;
         return;
       }
-      const windup = humanIsFrom ? 180 : 400;
+      // CPU waits to set the floor before the outlet — no instant outlet dunks.
+      if (!humanOffense && now - ib.startedAt < 1500) {
+        state.message = "Inbound coming";
+        state.messageUntil = Math.max(state.messageUntil, now + 400);
+        return;
+      }
+      const windup = humanIsFrom ? 180 : humanOffense ? 420 : 1500;
       ib.releaseAt = now + windup;
-      ib.catchAt = ib.releaseAt + 520;
+      ib.catchAt = ib.releaseAt + (humanOffense ? 520 : 820);
       state.message = humanOffense ? "Inbound!" : "Inbound";
-      state.messageUntil = now + 900;
+      state.messageUntil = now + (humanOffense ? 900 : 1600);
     } else if (ib.userConfirmed && humanIsFrom) {
       state.message = "Stepping out…";
       state.messageUntil = Math.max(state.messageUntil, now + 400);
@@ -1658,7 +1892,11 @@ function stepInbound(state: GameState, now: number) {
   // Snap inbounder fully in bounds.
   from.y = clamp(from.y, PLAYER_R + 0.4, H - PLAYER_R - 0.4);
   state.inbound = null;
-  markPossession(state, now);
+  markPossession(
+    state,
+    now,
+    ib.receiving === "opp" ? OPP_INBOUND_SETTLE_MS : POSSESSION_SETTLE_MS,
+  );
   for (const a of state.actors) {
     a.vx *= 0.2;
     a.vy *= 0.2;
@@ -1679,7 +1917,7 @@ function stepGame(
   dt: number,
   now: number,
   move: { x: number; y: number },
-  actions: Array<"shoot" | "pass" | "steal" | "block" | "rebound">,
+  actions: Array<"shoot" | "pass" | "steal" | "block" | "rebound" | "contest">,
   tuning: ReturnType<typeof difficultyTuning>,
 ) {
   // After a make: everyone runs to inbound spots — no teleports.
@@ -1722,7 +1960,16 @@ function stepGame(
         a.vy = move.y * jog;
       } else {
         const defending = a.side !== live.receiving;
-        const rush = isFrom ? 12 : defending ? 15.5 : 8.5;
+        // Opp inbounders / receivers jog into place — don't sprint the outlet.
+        const rush = isFrom
+          ? live.receiving === "opp"
+            ? 7.5
+            : 12
+          : defending
+            ? 15.5
+            : live.receiving === "opp"
+              ? 5.8
+              : 8.5;
         steerTo(a, spot.x, spot.y, dt, rush * tuning.aiSpeed * sf * 4.2);
       }
       updateFacing(a);
@@ -1807,6 +2054,30 @@ function stepGame(
   }
   separateActors(state.actors, state.ball.ownerId);
 
+  // Kill collision jitter so idle / planted feet don't moonwalk.
+  // Don't freeze players mid-cut / drive / bring-up.
+  for (const a of state.actors) {
+    const isHumanDrive =
+      a.id === state.controlId &&
+      a.side === "you" &&
+      Math.hypot(move.x, move.y) > 0.15;
+    if (isHumanDrive) continue;
+    if (
+      a.offenseRole === "cut" ||
+      a.offenseRole === "roll" ||
+      a.offenseRole === "drive" ||
+      a.offenseRole === "crash" ||
+      a.offenseRole === "bring"
+    ) {
+      continue;
+    }
+    const spd = Math.hypot(a.vx, a.vy);
+    if (spd > 0 && spd < 2.35) {
+      a.vx = 0;
+      a.vy = 0;
+    }
+  }
+
   const owner = state.ball.ownerId
     ? state.actors.find((a) => a.id === state.ball.ownerId)
     : null;
@@ -1878,6 +2149,11 @@ function stepGame(
 function applySpacingSteer(state: GameState, a: Actor, dt: number) {
   // Ball handler shouldn't get shoved sideways by sticky defenders.
   if (state.ball.ownerId === a.id) return;
+  // Cutters / rollers keep their lane — light bump only.
+  const cuttingHard =
+    a.offenseRole === "cut" ||
+    a.offenseRole === "roll" ||
+    a.offenseRole === "drive";
   for (const other of state.actors) {
     if (other.id === a.id) continue;
     const dx = a.x - other.x;
@@ -1886,8 +2162,13 @@ function applySpacingSteer(state: GameState, a: Actor, dt: number) {
     if (d < MIN_SEPARATION * 1.15) {
       // Mild ease-off vs the handler — still allow bodying up on drives.
       const againstHandler = state.ball.ownerId === other.id ? 0.78 : 1;
+      const cutScale = cuttingHard ? 0.35 : 1;
       const force =
-        ((MIN_SEPARATION * 1.15 - d) / MIN_SEPARATION) * 36 * dt * againstHandler;
+        ((MIN_SEPARATION * 1.15 - d) / MIN_SEPARATION) *
+        36 *
+        dt *
+        againstHandler *
+        cutScale;
       a.vx += (dx / d) * force;
       a.vy += (dy / d) * force;
     }
@@ -1906,84 +2187,337 @@ function actorPhase(a: Actor, now: number): number {
   return (now / 1000) * (0.7 + (h % 7) * 0.12) + (h % 100) * 0.07;
 }
 
-/** Active off-ball cuts, screens, and spot-ups toward the attack basket. */
-function offenseSpot(
+function attackRimY(side: Side): number {
+  return side === "you" ? 4 : H - 4;
+}
+
+function wingSpotY(side: Side): number {
+  return side === "you" ? 24 : H - 24;
+}
+
+function elbowSpotY(side: Side): number {
+  return side === "you" ? 34 : H - 34;
+}
+
+function towardRimSign(side: Side): number {
+  return side === "you" ? -1 : 1;
+}
+
+function wingLaneX(slot: CourtPos, preferLeft?: boolean): number {
+  if (slot === "PG") return preferLeft ? 16 : 34;
+  if (slot === "SG" || slot === "PF") return 10;
+  if (slot === "SF") return 40;
+  return slot === "C" ? 28 : 22;
+}
+
+function defenderOf(state: GameState, man: Actor): Actor | null {
+  return (
+    state.actors.find((d) => d.side !== man.side && d.slot === man.slot) ?? null
+  );
+}
+
+function screenSpotFor(ballOwner: Actor, stopper: Actor): { x: number; y: number } {
+  const dx = ballOwner.x - stopper.x;
+  const dy = ballOwner.y - stopper.y;
+  const m = Math.hypot(dx, dy) || 1;
+  // Angle the screen between ball and defender, slightly toward the rim.
+  const rimY = attackRimY(ballOwner.side);
+  const toRimX = 25 - stopper.x;
+  const toRimY = rimY - stopper.y;
+  const rm = Math.hypot(toRimX, toRimY) || 1;
+  return {
+    x: clamp(
+      stopper.x + (dx / m) * 1.55 + (-dy / m) * 1.05 + (toRimX / rm) * 0.35,
+      6,
+      W - 6,
+    ),
+    y: clamp(
+      stopper.y + (dy / m) * 1.55 + (dx / m) * 1.05 + (toRimY / rm) * 0.45,
+      6,
+      H - 6,
+    ),
+  };
+}
+
+function backdoorOpen(a: Actor, defender: Actor | null): boolean {
+  if (!defender) return true;
+  const rimY = attackRimY(a.side);
+  const manToRim = dist(a.x, a.y, 25, rimY);
+  const defToRim = dist(defender.x, defender.y, 25, rimY);
+  // Defender overplays high / toward the ball — backdoor is live.
+  const overplay =
+    a.side === "you"
+      ? defender.y > a.y + 1.2
+      : defender.y < a.y - 1.2;
+  return overplay || defToRim > manToRim + 1.4;
+}
+
+/**
+ * Pick a committed off-ball job. Roles last seconds so players cut/screen
+ * with purpose instead of phase-wobbling in place.
+ */
+function pickOffBallRole(
+  a: Actor,
+  ballOwner: Actor,
+  now: number,
+  state: GameState,
+): void {
+  const rimY = attackRimY(a.side);
+  const wingY = wingSpotY(a.side);
+  const elbowY = elbowSpotY(a.side);
+  const toward = towardRimSign(a.side);
+  const lane = wingLaneX(a.slot);
+  const roles = teamOffenseRoles(state, a.side);
+  const stopper = onBallDefender(state, ballOwner);
+  const myDef = defenderOf(state, a);
+  const ballInFront =
+    a.side === "you" ? ballOwner.y < HALF + 4 : ballOwner.y > HALF - 4;
+  const seed =
+    (Math.floor(now / 100) + a.id.charCodeAt(a.id.length - 1) * 17) % 100;
+
+  // Still bringing it up — clear out ahead of the ball, don't clog.
+  if (!ballInFront) {
+    setOffenseIntent(
+      a,
+      "clear",
+      lane,
+      a.side === "you"
+        ? clamp(HALF - 8 - (a.slot === "C" || a.slot === "PF" ? 4 : 0), 10, HALF - 4)
+        : clamp(HALF + 8 + (a.slot === "C" || a.slot === "PF" ? 4 : 0), HALF + 4, H - 10),
+      now,
+      1600 + (seed % 800),
+    );
+    return;
+  }
+
+  const isBig = a.slot === "C" || a.slot === "PF";
+  const isWing = a.slot === "SG" || a.slot === "SF";
+
+  // Your defender left to help — space out and be ready for the kick.
+  const helpNow = helpDefenseContext(state, ballOwner);
+  if (helpNow.needed && helpNow.openMan?.id === a.id) {
+    const weakX =
+      ballOwner.x < 25
+        ? clamp(lane < 25 ? 12 : 40, 6, W - 6)
+        : clamp(lane > 25 ? 38 : 10, 6, W - 6);
+    setOffenseIntent(
+      a,
+      a.shooting >= 76 ? "flare" : "spot",
+      weakX,
+      clamp(isBig ? elbowY : wingY, 8, H - 8),
+      now,
+      1400 + (seed % 500),
+    );
+    return;
+  }
+
+  // Short roll after a finished screen window.
+  if (a.offenseRole === "screen") {
+    setOffenseIntent(
+      a,
+      "roll",
+      clamp(25 + (lane - 25) * 0.25, 12, 38),
+      clamp(rimY + toward * -8, 6, H - 6),
+      now,
+      1600 + (seed % 600),
+    );
+    return;
+  }
+
+  const wantScreen =
+    isBig &&
+    !roles.screener &&
+    stopper != null &&
+    dist(a.x, a.y, ballOwner.x, ballOwner.y) < 22 &&
+    seed < (a.slot === "C" ? 72 : 55);
+  if (wantScreen && stopper) {
+    const spot = screenSpotFor(ballOwner, stopper);
+    setOffenseIntent(a, "screen", spot.x, spot.y, now, 2200 + (seed % 900));
+    return;
+  }
+
+  const canCut =
+    !roles.cutter &&
+    (isWing || a.slot === "PG" || (isBig && seed > 70)) &&
+    (backdoorOpen(a, myDef) ||
+      seed < 38 ||
+      (roles.screener != null && seed < 58));
+  if (canCut) {
+    const cutX = clamp(
+      25 + (lane - 25) * 0.2 + (seed % 2 === 0 ? -2.5 : 2.5),
+      8,
+      W - 8,
+    );
+    setOffenseIntent(
+      a,
+      "cut",
+      cutX,
+      clamp(rimY + toward * -3.5, 5, H - 5),
+      now,
+      1400 + (seed % 700),
+    );
+    return;
+  }
+
+  if (isBig && seed < 48) {
+    // Duck-in / seal on the block.
+    setOffenseIntent(
+      a,
+      "post",
+      clamp(lane < 25 ? 16 : 34, 10, 40),
+      clamp(rimY + toward * -10, 8, H - 8),
+      now,
+      2400 + (seed % 1000),
+    );
+    return;
+  }
+
+  if (isWing && seed < 42) {
+    // Flare to the corner / weak-side wing for a kick-out.
+    const weak = ballOwner.x < 25 ? 40 : 10;
+    setOffenseIntent(
+      a,
+      "flare",
+      weak,
+      clamp(wingY + toward * 2, 8, H - 8),
+      now,
+      2000 + (seed % 900),
+    );
+    return;
+  }
+
+  if (a.slot === "PG" || seed > 80) {
+    // Clear the paint / opposite elbow for the driver.
+    const clearX = ballOwner.x < 25 ? 38 : 12;
+    setOffenseIntent(
+      a,
+      "clear",
+      clearX,
+      clamp(elbowY + toward * 2, 10, H - 10),
+      now,
+      1800 + (seed % 800),
+    );
+    return;
+  }
+
+  // Default: spaced wing / elbow spot-up — stable, no wobble.
+  const spotX = clamp(lane + (lane < 25 ? -2 : 2), 6, W - 6);
+  const spotY = isBig
+    ? clamp(elbowY + toward * -2, 10, H - 10)
+    : clamp(wingY, 8, H - 8);
+  setOffenseIntent(a, "spot", spotX, spotY, now, 2600 + (seed % 1200));
+}
+
+/**
+ * Refresh dynamic targets (screens track the on-ball defender) and
+ * return the committed destination. Plants when arrived.
+ */
+function refreshOffenseTarget(
   a: Actor,
   ballOwner: Actor | null,
   now: number,
   state: GameState,
-): { x: number; y: number } {
-  const attackY = a.side === "you" ? 9 : H - 9;
-  const wingY = a.side === "you" ? 26 : H - 26;
-  const elbowY = a.side === "you" ? 36 : H - 36;
-  const phase = actorPhase(a, now);
-  // Faster role cycling so they cut / screen / space like a live offense.
-  const mode = Math.floor(phase * 1.35) % 5;
-  const wobble = Math.sin(phase * 2.4) * 3.2;
-  const lane = slotLaneX(a.slot);
-  const towardRim = a.side === "you" ? -1 : 1;
-
-  if (a.slot === "C") {
-    // Big: duck-in, seal, or set a ball screen.
-    if (mode <= 1 && ballOwner) {
-      const stopper = onBallDefender(state, ballOwner);
-      if (stopper) {
-        return {
-          x: clamp(stopper.x + (ballOwner.x - stopper.x) * 0.35 + wobble * 0.3, 8, W - 8),
-          y: clamp(stopper.y + towardRim * 1.2, 6, H - 6),
-        };
-      }
-    }
-    return {
-      x: clamp(25 + wobble * 0.7, 10, 40),
-      y: clamp(attackY + (a.side === "you" ? 7 : -7) + Math.cos(phase) * 2.5, 6, H - 6),
-    };
+): { x: number; y: number; plant: boolean; sprint: boolean } {
+  if (!ballOwner || ballOwner.side !== a.side) {
+    return { x: a.x, y: a.y, plant: true, sprint: false };
   }
 
-  if (mode === 0) {
-    // Hard cut to the rim
-    return {
-      x: clamp(25 + (lane - 25) * 0.35 + wobble * 0.5, 7, W - 7),
-      y: clamp(attackY + Math.sin(phase) * 1.5, 5, H - 5),
-    };
+  if (a.offenseRole === "none" || now >= a.offenseUntil) {
+    pickOffBallRole(a, ballOwner, now, state);
   }
-  if (mode === 1) {
-    // Wing spot-up / spacing
-    return {
-      x: clamp(lane + (lane < 25 ? -3 : 3) + wobble * 0.4, 5, W - 5),
-      y: clamp(wingY + Math.cos(phase * 1.4) * 3.5, 8, H - 8),
-    };
-  }
-  if (mode === 2 && ballOwner) {
-    // Flash to the ball for a handoff / kick-out
-    return {
-      x: clamp(ballOwner.x + (lane - 25) * 0.5 + wobble, 6, W - 6),
-      y: clamp(
-        ballOwner.y + towardRim * -6 + Math.sin(phase) * 2,
-        6,
-        H - 6,
-      ),
-    };
-  }
-  if (mode === 3 && ballOwner) {
-    // Set a screen on the on-ball defender
+
+  // Live-update screen angle while committed.
+  if (a.offenseRole === "screen") {
     const stopper = onBallDefender(state, ballOwner);
     if (stopper) {
-      const dx = ballOwner.x - stopper.x;
-      const dy = ballOwner.y - stopper.y;
-      const m = Math.hypot(dx, dy) || 1;
-      // Plant next to the defender, toward the ball — classic ball-screen angle.
-      return {
-        x: clamp(stopper.x + (dx / m) * 1.4 + (-dy / m) * 1.1, 6, W - 6),
-        y: clamp(stopper.y + (dy / m) * 1.4 + (dx / m) * 1.1, 6, H - 6),
-      };
+      const spot = screenSpotFor(ballOwner, stopper);
+      a.offenseTx = spot.x;
+      a.offenseTy = spot.y;
     }
   }
-  // Elbow / high post / curl
+
+  // After a cut finishes near the rim, briefly hold then re-space.
+  if (
+    a.offenseRole === "cut" &&
+    dist(a.x, a.y, a.offenseTx, a.offenseTy) < 2.2 &&
+    now > a.offenseUntil - 400
+  ) {
+    // Let the hold expire into a new role next tick.
+  }
+
+  const gap = dist(a.x, a.y, a.offenseTx, a.offenseTy);
+  const plantRoles: OffenseRole[] = ["spot", "screen", "post", "clear", "flare", "hold"];
+  const sprintRoles: OffenseRole[] = ["cut", "roll", "drive", "crash"];
+  // Arrive at a cut/roll finish → plant so feet don't shuffle on the block.
+  const arrivedSprint = sprintRoles.includes(a.offenseRole) && gap < 1.55;
+  const plant =
+    arrivedSprint ||
+    (plantRoles.includes(a.offenseRole) && gap < 1.35) ||
+    (!sprintRoles.includes(a.offenseRole) &&
+      !plantRoles.includes(a.offenseRole) &&
+      gap < 1.1);
   return {
-    x: clamp(lane * 0.5 + 25 * 0.5 + wobble * 0.6, 8, W - 8),
-    y: clamp(elbowY + Math.sin(phase * 1.8) * 4.5, 10, H - 10),
+    x: a.offenseTx,
+    y: a.offenseTy,
+    plant,
+    sprint: sprintRoles.includes(a.offenseRole) && !arrivedSprint,
   };
+}
+
+/** Best teammate to feed right now (cutter / roller / open shooter / help kick). */
+function bestPassTarget(
+  state: GameState,
+  handler: Actor,
+): Actor | null {
+  const rimY = attackRimY(handler.side);
+  const mates = state.actors.filter(
+    (t) => t.side === handler.side && t.id !== handler.id,
+  );
+  if (mates.length === 0) return null;
+
+  const help = helpDefenseContext(state, handler);
+  const helpOpenId = help.openMan?.id ?? null;
+  // Who is currently digging on the ball (left their man)?
+  const helpersAway = new Set<string>();
+  if (help.needed && help.helper) helpersAway.add(help.helper.id);
+
+  let best: Actor | null = null;
+  let bestScore = -999;
+  for (const m of mates) {
+    const foe = nearestFoeDist(state, m);
+    const rim = dist(m.x, m.y, 25, rimY);
+    const passDist = dist(handler.x, handler.y, m.x, m.y);
+    if (passDist > 28) continue;
+    const myDef = defenderOf(state, m);
+    const defHelping =
+      myDef != null &&
+      (helpersAway.has(myDef.id) ||
+        (help.helper != null && myDef.id === help.helper.id));
+    // Effective openness — if their man left to help, treat them as wide open.
+    const openGap = defHelping ? Math.max(foe, 5.5) : foe;
+
+    let score = openGap * 1.45 - rim * 0.32 - passDist * 0.08;
+    if (helpOpenId === m.id) score += 8.5;
+    else if (defHelping) score += 6.2;
+    if (m.offenseRole === "cut" && rim < 14) score += 6.5;
+    if (m.offenseRole === "roll" && rim < 16) score += 5.5;
+    if (m.offenseRole === "post" && openGap > 2.6) score += 3.2;
+    if (
+      (m.offenseRole === "spot" || m.offenseRole === "flare" || m.offenseRole === "clear") &&
+      openGap > 3.2 &&
+      m.shooting >= 74
+    ) {
+      score += 4.2;
+    }
+    if (openGap < 2.1 && !defHelping) score -= 4;
+    if (score > bestScore) {
+      bestScore = score;
+      best = m;
+    }
+  }
+  // Lower bar when help D created a kick-out.
+  const minScore = help.needed && helpOpenId ? 0.4 : 1.2;
+  return bestScore > minScore ? best : null;
 }
 
 /** Matching-slot man assignment on the other team. */
@@ -2001,15 +2535,109 @@ function onBallDefender(state: GameState, ballOwner: Actor): Actor | null {
   );
 }
 
+/** True when the offensive man has beaten this defender toward the rim. */
+function defenderBeatenBy(
+  defender: Actor,
+  man: Actor,
+  basketY: number,
+): boolean {
+  const manToRim = dist(man.x, man.y, 25, basketY);
+  const meToRim = dist(defender.x, defender.y, 25, basketY);
+  const manSpeed = Math.hypot(man.vx, man.vy);
+  const towardRim =
+    defender.side === "you" ? man.vy > 2.2 : man.vy < -2.2;
+  // Past the defender toward the cup, or clearly driving downhill with a step.
+  return (
+    manToRim < meToRim - 0.75 ||
+    (towardRim && manSpeed > 5.5 && manToRim < meToRim + 0.6 && manToRim < 22)
+  );
+}
+
+/**
+ * On-ball defender got cooked and the ball is attacking — weak side should help.
+ */
+function helpDefenseContext(state: GameState, ballOwner: Actor) {
+  const defSide: Side = ballOwner.side === "you" ? "opp" : "you";
+  const basketY = defSide === "you" ? H - 4 : 4;
+  const ballToRim = dist(ballOwner.x, ballOwner.y, 25, basketY);
+  const primary = onBallDefender(state, ballOwner);
+  if (!primary) {
+    return {
+      needed: ballToRim < 18,
+      primary: null as Actor | null,
+      helper: null as Actor | null,
+      openMan: null as Actor | null,
+      ballToRim,
+      basketY,
+    };
+  }
+  const beaten = defenderBeatenBy(primary, ballOwner, basketY);
+  const attacking =
+    ballToRim < 24 &&
+    (ballOwner.side === "you"
+      ? ballOwner.y < HALF + 6
+      : ballOwner.y > HALF - 6);
+  const needed = beaten && attacking;
+
+  // Best helper: nearest off-ball defender who isn't already the primary,
+  // prefers someone whose man is farther from the rim (safe to leave).
+  let helper: Actor | null = null;
+  let bestScore = -999;
+  if (needed) {
+    for (const d of state.actors) {
+      if (d.side !== defSide || d.id === primary.id) continue;
+      if (d.id === state.controlId && d.side === "you") continue; // human steers self
+      const man = manAssignment(d, state);
+      if (!man) continue;
+      const manToRim = dist(man.x, man.y, 25, basketY);
+      // Don't abandon a cutter already at the rim.
+      if (manToRim < 11) continue;
+      const toBall = dist(d.x, d.y, ballOwner.x, ballOwner.y);
+      const toHelpGap = dist(
+        d.x,
+        d.y,
+        ballOwner.x * 0.55 + 25 * 0.45,
+        ballOwner.y * 0.45 + basketY * 0.55,
+      );
+      const score =
+        manToRim * 0.55 -
+        toHelpGap * 0.9 -
+        toBall * 0.25 +
+        (d.slot === "C" || d.slot === "PF" ? 1.5 : 0) +
+        (d.defense - 70) * 0.04;
+      if (score > bestScore) {
+        bestScore = score;
+        helper = d;
+      }
+    }
+  }
+
+  const openMan = helper ? manAssignment(helper, state) : null;
+  return { needed, primary, helper, openMan, ballToRim, basketY };
+}
+
+/** Spot between the ball and the rim — classic help dig. */
+function helpDigSpot(ballOwner: Actor, basketY: number): { x: number; y: number } {
+  const toBx = 25 - ballOwner.x;
+  const toBy = basketY - ballOwner.y;
+  const toB = Math.hypot(toBx, toBy) || 1;
+  // Cut off the drive a step ahead of the ball toward the paint.
+  return {
+    x: clamp(ballOwner.x + (toBx / toB) * 3.4, 6, W - 6),
+    y: clamp(ballOwner.y + (toBy / toB) * 3.4, 6, H - 6),
+  };
+}
+
 /**
  * Half-court man-to-man: stay between your man and the rim.
- * No ball-chasing — help only when the ball is in the paint and your man is parked.
+ * Rotates into a help dig when the on-ball defender is beaten.
  */
 function defenseSpot(
   a: Actor,
   assignment: Actor,
   ballOwner: Actor | null,
   now: number,
+  help?: ReturnType<typeof helpDefenseContext> | null,
 ): { x: number; y: number } {
   const phase = actorPhase(a, now);
   const basketY = a.side === "you" ? H - 4 : 4;
@@ -2023,6 +2651,12 @@ function defenseSpot(
       ? assignment.vy > 2.5 || manSpeed > 6
       : assignment.vy < -2.5 || manSpeed > 6);
 
+  // Designated helper sprints to the dig — leave your man.
+  if (help?.needed && help.helper?.id === a.id && ballOwner) {
+    const dig = helpDigSpot(ballOwner, basketY);
+    return { x: dig.x, y: dig.y };
+  }
+
   const lag = onBall ? (driving ? 0.05 : 0.1 + Math.min(0.1, manSpeed * 0.01)) : 0.05;
   const predX = assignment.x + assignment.vx * lag;
   const predY = assignment.y + assignment.vy * lag;
@@ -2030,9 +2664,18 @@ function defenseSpot(
   const toBx = 25 - predX;
   const toBy = basketY - predY;
   const toB = Math.hypot(toBx, toBy) || 1;
-  const cushion = onBall ? (driving ? 2.2 : manSpeed < 3 ? 2.7 : 3.2) : 2.7;
-  const wobbleX = Math.sin(phase * 2.2) * (onBall ? 0.3 : 0.9);
-  const wobbleY = Math.cos(phase * 1.7) * (onBall ? 0.2 : 0.75);
+  // Idle / slow handlers get a bigger gap so AI doesn't walk into their chest.
+  const cushion = onBall
+    ? driving
+      ? 2.35
+      : manSpeed < 2.2
+        ? GUARD_HOLD_DIST
+        : manSpeed < 5
+          ? 3.15
+          : 3.35
+    : OFFBALL_HOLD_DIST;
+  const wobbleX = Math.sin(phase * 2.2) * (onBall ? (manSpeed < 2.2 ? 0.08 : 0.22) : 0.75);
+  const wobbleY = Math.cos(phase * 1.7) * (onBall ? (manSpeed < 2.2 ? 0.06 : 0.16) : 0.65);
 
   let x = predX + (toBx / toB) * cushion + wobbleX;
   let y = predY + (toBy / toB) * cushion + wobbleY;
@@ -2042,6 +2685,13 @@ function defenseSpot(
     // Recover between your man and the rim — still your man, not the ball.
     x = assignment.x * 0.4 + 25 * 0.6;
     y = assignment.y * 0.45 + basketY * 0.55;
+  } else if (!onBall && ballOwner && help?.needed) {
+    // Soft stunt toward the ball even if you're not the primary helper.
+    const ballToRim = dist(ballOwner.x, ballOwner.y, 25, basketY);
+    if (ballToRim < 18 && manToRim > 14) {
+      x = x * 0.55 + ballOwner.x * 0.2 + 25 * 0.25;
+      y = y * 0.5 + ballOwner.y * 0.2 + basketY * 0.3;
+    }
   } else if (!onBall && ballOwner) {
     const ballToRim = dist(ballOwner.x, ballOwner.y, 25, basketY);
     // Weak-side help ONLY if the ball is in the paint and your man isn't a cutter.
@@ -2086,8 +2736,21 @@ function liveMeterSpeed(
   const { close, veryClose, nearest } = defensePressure(state, shooter);
   const contestFactor =
     veryClose * 0.38 + close * 0.16 + clamp((3.6 - nearest) / 3.6, 0, 1) * 0.45;
+  // Elite shooters only — slight ease on the timing bar (Curry-tier feels calmer).
+  const shootEase =
+    shooter.shooting >= 90
+      ? 0.12
+      : shooter.shooting >= 84
+        ? 0.07
+        : shooter.shooting >= 78
+          ? 0.03
+          : 0;
 
-  return tuning.meterSpeed * (0.55 + distFactor * 0.75 + contestFactor * 0.95);
+  return (
+    tuning.meterSpeed *
+    (0.55 + distFactor * 0.75 + contestFactor * 0.95) *
+    (1 - shootEase)
+  );
 }
 
 function steerTo(
@@ -2137,6 +2800,15 @@ function tryAerialContest(
 ) {
   if (!state.ball.inAir || state.ball.loose || !state.ball.shooterId) return;
   const shooter = state.actors.find((a) => a.id === state.ball.shooterId);
+  // Your green is money — don't tip it in flight. CPU greens can still get swatted.
+  if (
+    shooter?.id === state.controlId &&
+    state.ball.timing != null &&
+    state.ball.releaseGreenWidth != null &&
+    meterGrade(state.ball.timing, state.ball.releaseGreenWidth) === "green"
+  ) {
+    return;
+  }
   for (const a of state.actors) {
     if (a.id === state.controlId) continue;
     if (shooter && a.side === shooter.side) continue;
@@ -2147,9 +2819,9 @@ function tryAerialContest(
         ? (shooter.shooting + shooter.finishing) * 0.5
         : 70;
     const rate =
-      0.012 *
+      0.038 *
       tuning.aiSpeed *
-      clamp((a.defense - shootSkill + 40) / 100, 0.4, 1.4);
+      clamp((a.defense - shootSkill + 40) / 100, 0.55, 1.75);
     if (Math.random() < rate) {
       // Tip into a live loose ball — no teleport.
       state.ball.loose = true;
@@ -2166,6 +2838,7 @@ function tryAerialContest(
       state.messageUntil = now + 1800;
       burstFx(state, a.x, a.y, "#93c5fd", 14);
       burstText(state, a.x, a.y - 3, "BLOCK", "#93c5fd");
+      triggerDefenseCallout(state, now, "block");
       if (shooter?.id === state.controlId) beginSlowMo(state, now, 900);
       return;
     }
@@ -2208,114 +2881,192 @@ function aiThink(
   }
 
   if (hasBall && !state.ball.inAir) {
-    const phase = actorPhase(a, now);
-    const attackMode = Math.floor(phase * 0.55) % 4;
     const gap = nearestFoeDist(state, a);
-    const rimY = attackBasketY + (a.side === "you" ? 9 : -9);
+    const rimApproachY = attackBasketY + (a.side === "you" ? 9 : -9);
     const rimDist = dist(a.x, a.y, 25, attackBasketY);
     const inFrontcourt = a.side === "you" ? a.y < HALF - 2 : a.y > HALF + 2;
     const settled = now >= state.possessionReadyAt;
     const shotClockPanic = state.shotClock <= 5;
     const pressure = defensePressure(state, a);
+    const roles = teamOffenseRoles(state, a.side);
+    const helpCtx = helpDefenseContext(state, a);
+    const passTarget = bestPassTarget(state, a);
+    const screenerNear =
+      roles.screener != null &&
+      dist(a.x, a.y, roles.screener.x, roles.screener.y) < 5.5;
+    const helperOnBall =
+      helpCtx.helper != null &&
+      dist(a.x, a.y, helpCtx.helper.x, helpCtx.helper.y) < 5.2;
 
-    let targetX: number;
-    let targetY: number;
+    // Commit on-ball roles for a beat so they don't sine-wobble.
+    if (
+      a.offenseRole !== "bring" &&
+      a.offenseRole !== "drive" &&
+      a.offenseRole !== "hold" &&
+      now >= a.offenseUntil
+    ) {
+      a.offenseRole = "none";
+    }
+
     if (!inFrontcourt || !settled) {
-      // Bring it up — advance past half before hunting a shot.
       const advanceY =
         a.side === "you"
-          ? clamp(a.y - 14, 18, HALF - 4)
-          : clamp(a.y + 14, HALF + 4, H - 18);
-      targetX = clamp(25 + Math.sin(phase * 1.6) * 6, 10, W - 10);
-      targetY = advanceY;
-      steerTo(a, targetX, targetY, dt, spd * 7.2);
-    } else if ((attackMode === 0 || gap > 4.4) && gap > 2.6 && pressure.veryClose === 0) {
-      // Attack the rim only with a real lane — not every open frame.
-      targetX = clamp(25 + Math.sin(phase * 3.1) * 2.5, 10, W - 10);
-      targetY = rimY;
-      steerTo(a, targetX, targetY, dt, spd * (gap > 4 ? 8.2 : 6.8));
-    } else if (attackMode === 1) {
-      targetX = clamp(slotLaneX(a.slot) + Math.sin(phase * 2) * 2, 7, W - 7);
-      targetY = rimY + (a.side === "you" ? 4 : -4);
-      steerTo(a, targetX, targetY, dt, spd * 6.4);
-    } else if (attackMode === 2) {
-      targetX = clamp(a.x + Math.sin(phase * 5.5) * 7, 6, W - 6);
-      targetY = clamp(a.y + (a.side === "you" ? -3 : 3), 6, H - 6);
-      steerTo(a, targetX, targetY, dt, spd * 5.8);
+          ? clamp(a.y - 16, 16, HALF - 3)
+          : clamp(a.y + 16, HALF + 3, H - 16);
+      const bringX = clamp(
+        25 + (a.x < 25 ? -3 : 3) * 0.4,
+        12,
+        W - 12,
+      );
+      setOffenseIntent(a, "bring", bringX, advanceY, now, 900);
+      const bringAccel =
+        !settled && a.side === "opp" ? spd * 4.6 : spd * 7.4;
+      steerTo(a, a.offenseTx, a.offenseTy, dt, bringAccel);
     } else {
-      targetX = clamp(25 + Math.cos(phase * 2.2) * 5, 9, W - 9);
-      targetY = rimY + (a.side === "you" ? 6 : -6);
-      steerTo(a, targetX, targetY, dt, spd * 6.2);
+      // Help drew — kick to the open man immediately.
+      const helpKick =
+        passTarget &&
+        helpCtx.needed &&
+        (helpCtx.openMan?.id === passTarget.id || helperOnBall) &&
+        nearestFoeDist(state, passTarget) > 2.6;
+      // Prefer feeding a live cut / roll before forcing a contested heat-check.
+      const feedCut =
+        passTarget &&
+        (passTarget.offenseRole === "cut" ||
+          passTarget.offenseRole === "roll") &&
+        nearestFoeDist(state, passTarget) > 2.4;
+      const kickOut =
+        passTarget &&
+        (passTarget.offenseRole === "spot" ||
+          passTarget.offenseRole === "flare" ||
+          passTarget.offenseRole === "clear") &&
+        nearestFoeDist(state, passTarget) > 3.5 &&
+        (pressure.veryClose > 0 || helperOnBall);
+
+      if (
+        (helpKick || feedCut || kickOut) &&
+        passTarget &&
+        Math.random() <
+          dt *
+            (helpKick ? 3.6 : feedCut ? 2.4 : 1.35) *
+            tuning.aiSpeed
+      ) {
+        doPass(state, a, passTarget);
+        applySpacingSteer(state, a, dt);
+        return;
+      }
+
+      const laneOpen = gap > 3.2 && pressure.veryClose === 0;
+      const shouldDrive =
+        (laneOpen || screenerNear || a.offenseRole === "drive") &&
+        rimDist > 10 &&
+        (a.finishing >= 70 || gap > 3.8 || screenerNear);
+
+      if (shouldDrive && a.offenseRole !== "hold") {
+        // Drive off the screen or into the open lane — commit ~1.5s.
+        if (a.offenseRole !== "drive" || now >= a.offenseUntil) {
+          const driveX = screenerNear && roles.screener
+            ? clamp(
+                roles.screener.x + (25 - roles.screener.x) * 0.35,
+                10,
+                W - 10,
+              )
+            : clamp(25 + (a.x - 25) * 0.15, 12, W - 12);
+          setOffenseIntent(a, "drive", driveX, rimApproachY, now, 1500);
+        }
+        steerTo(a, a.offenseTx, a.offenseTy, dt, spd * (screenerNear ? 8.6 : 7.6));
+      } else if (pressure.veryClose > 0 && rimDist > 14) {
+        // Body-up: create a bit of space toward the weak side, then kick.
+        if (a.offenseRole !== "hold" || now >= a.offenseUntil) {
+          const weakX = a.x < 25 ? a.x + 5 : a.x - 5;
+          setOffenseIntent(
+            a,
+            "hold",
+            clamp(weakX, 8, W - 8),
+            clamp(a.y + towardRimSign(a.side) * -2, 8, H - 8),
+            now,
+            700,
+          );
+        }
+        const holdGap = dist(a.x, a.y, a.offenseTx, a.offenseTy);
+        if (holdGap > 1.2) {
+          steerTo(a, a.offenseTx, a.offenseTy, dt, spd * 4.2);
+        } else {
+          a.vx *= 0.55;
+          a.vy *= 0.55;
+        }
+        if (
+          passTarget &&
+          Math.random() < dt * 1.8 * tuning.aiSpeed
+        ) {
+          doPass(state, a, passTarget);
+          applySpacingSteer(state, a, dt);
+          return;
+        }
+      } else {
+        // Patient attack — ease toward the nail / elbow, look for a play.
+        if (a.offenseRole !== "hold" || now >= a.offenseUntil) {
+          setOffenseIntent(
+            a,
+            "hold",
+            clamp(25 + (a.x < 25 ? -4 : 4), 14, W - 14),
+            clamp(elbowSpotY(a.side), 12, H - 12),
+            now,
+            1100,
+          );
+        }
+        const holdGap = dist(a.x, a.y, a.offenseTx, a.offenseTy);
+        if (holdGap > 1.4) {
+          steerTo(a, a.offenseTx, a.offenseTy, dt, spd * 5.2);
+        } else {
+          a.vx *= 0.5;
+          a.vy *= 0.5;
+        }
+      }
     }
 
     const finishBias = a.finishing / 99;
     const shootBias = a.shooting / 99;
-    // No logo heaves. Backcourt / unsettled = zero. Deep only on shot-clock panic.
     let shootRate = 0;
     if (settled && (inFrontcourt || shotClockPanic)) {
       if (rimDist < 11) {
         shootRate =
           pressure.veryClose > 0
             ? 0.55 + finishBias * 0.7
-            : 1.35 + finishBias * 1.6;
+            : 1.45 + finishBias * 1.6;
       } else if (rimDist < 16) {
         shootRate =
           pressure.nearest < 2.8
-            ? 0.25 + finishBias * 0.35
-            : 0.75 + finishBias * 1.0;
+            ? 0.22 + finishBias * 0.3
+            : 0.7 + finishBias * 0.95;
       } else if (rimDist < 22) {
         shootRate =
           pressure.nearest < 3.2
-            ? 0.08 + shootBias * 0.25
-            : 0.28 + shootBias * 0.85;
+            ? 0.06 + shootBias * 0.2
+            : 0.24 + shootBias * 0.8;
       } else if (rimDist <= CPU_MAX_SHOT_DIST) {
         shootRate = shotClockPanic
           ? 0.55 + shootBias * 0.4
-          : pressure.nearest >= 3.6
-            ? 0.06 + shootBias * 0.35
+          : pressure.nearest >= 3.8
+            ? 0.05 + shootBias * 0.32
             : 0;
       } else if (shotClockPanic && rimDist < 34) {
         shootRate = 0.35;
       }
     }
 
-    const wantPass =
-      (!inFrontcourt && settled) ||
-      (pressure.veryClose > 0 && rimDist > 12) ||
-      (rimDist > 18 && pressure.nearest < 3.0);
-
     if (shootRate > 0 && Math.random() < dt * shootRate * tuning.aiSpeed) {
       const skill = rimDist < 16 ? a.finishing : a.shooting;
-      const timing =
-        0.42 +
-        (skill - 70) / 220 +
-        (Math.random() - 0.5) * (0.34 - (skill - 60) / 280);
-      launchShot(state, a, clamp(timing, 0.12, 0.88));
-    } else if (Math.random() < dt * (wantPass ? 0.55 : 0.2)) {
-      const mates = state.actors
-        .filter((t) => t.side === a.side && t.id !== a.id)
-        .sort((p, q) => {
-          const pFront =
-            (a.side === "you" ? p.y : H - p.y) - (a.side === "you" ? q.y : H - q.y);
-          const pRim = dist(p.x, p.y, 25, attackBasketY);
-          const qRim = dist(q.x, q.y, 25, attackBasketY);
-          // Prefer teammates ahead / closer to the rim, still open.
-          return pRim - qRim + pFront * 0.15;
-        });
-      const target =
-        mates.find(
-          (m) =>
-            dist(m.x, m.y, 25, attackBasketY) < 16 &&
-            nearestFoeDist(state, m) > 2.8,
-        ) ??
-        mates.find((m) => {
-          const ahead =
-            a.side === "you" ? m.y < a.y - 2 : m.y > a.y + 2;
-          return ahead && dist(a.x, a.y, m.x, m.y) < 22;
-        }) ??
-        mates[0];
-      if (target && dist(a.x, a.y, target.x, target.y) < 26) {
-        doPass(state, a, target);
+      launchShot(state, a, cpuShotTiming(skill, tuning));
+    } else if (
+      passTarget &&
+      Math.random() <
+        dt *
+          (pressure.veryClose > 0 ? 0.85 : 0.28) *
+          tuning.aiSpeed
+    ) {
+      if (dist(a.x, a.y, passTarget.x, passTarget.y) < 26) {
+        doPass(state, a, passTarget);
       }
     }
     applySpacingSteer(state, a, dt);
@@ -2323,18 +3074,35 @@ function aiThink(
   }
 
   if (state.ball.inAir) {
-    const crashX = state.ball.x + (slotLaneX(a.slot) - 25) * 0.2;
-    const crashY = state.ball.y + (a.side === "you" ? 1.5 : -1.5);
-    steerTo(a, crashX, crashY, dt, 12 * tuning.aiSpeed * sf * 6);
+    // Crash the glass with purpose — no idle shuffle under the rim.
+    if (a.offenseRole !== "crash" || now >= a.offenseUntil) {
+      setOffenseIntent(
+        a,
+        "crash",
+        clamp(state.ball.x + (slotLaneX(a.slot) - 25) * 0.25, 6, W - 6),
+        clamp(state.ball.y + towardRimSign(a.side) * -1.2, 5, H - 5),
+        now,
+        1200,
+      );
+    }
+    steerTo(a, a.offenseTx, a.offenseTy, dt, 12 * tuning.aiSpeed * sf * 6.2);
     applySpacingSteer(state, a, dt);
     return;
   }
 
   if (teamHasBall) {
-    const spot = offenseSpot(a, ballOwner, now, state);
-    // Cutters sprint; screeners plant a bit slower.
-    const cutting = dist(spot.x, spot.y, 25, attackBasketY) < 14;
-    steerTo(a, spot.x, spot.y, dt, spd * (cutting ? 7.2 : 5.6));
+    const intent = refreshOffenseTarget(a, ballOwner, now, state);
+    if (intent.plant) {
+      a.vx *= 0.42;
+      a.vy *= 0.42;
+      if (Math.hypot(a.vx, a.vy) < 2.8) {
+        a.vx = 0;
+        a.vy = 0;
+      }
+    } else {
+      const accel = intent.sprint ? spd * 8.4 : spd * 6.2;
+      steerTo(a, intent.x, intent.y, dt, accel);
+    }
   } else if (ballOwner) {
     const assignment = manAssignment(a, state);
     if (!assignment) {
@@ -2376,35 +3144,119 @@ function aiThink(
 
     const camping =
       ballOwner.side === "you" &&
-      state.campTimer > 1.6;
-    const blownBy = manToRim < meToRim - 0.9;
-    const spot = defenseSpot(a, assignment, ballOwner, now);
-    const defAccel = blownBy
-      ? spd * 9.5
-      : onBall
-        ? spd * (ballToRim < 20 ? 7.4 : 6.2)
-        : spd * 6.4;
-    steerTo(a, spot.x, spot.y, dt, defAccel);
+      state.campTimer > 1.2;
+    const help = helpDefenseContext(state, ballOwner);
+    const blownBy = defenderBeatenBy(a, assignment, defendBasketY);
+    const iAmHelper = help.needed && help.helper?.id === a.id;
+    const myManDist = dist(a.x, a.y, assignment.x, assignment.y);
+    const holdDist = onBall ? GUARD_HOLD_DIST : OFFBALL_HOLD_DIST;
+    const handlerSpeed = Math.hypot(ballOwner.vx, ballOwner.vy);
+    const idleHandler = handlerSpeed < 2.4;
+    const spot = defenseSpot(a, assignment, ballOwner, now, help);
+    const gapToSpot = dist(a.x, a.y, spot.x, spot.y);
 
-    // Steals only in the half court, mostly on-ball.
+    // Help dig: sprint off your man and cut off the ball.
+    if (iAmHelper) {
+      steerTo(a, spot.x, spot.y, dt, spd * 10.2);
+      // Light strip chance while helping in the paint.
+      const helpDist = dist(a.x, a.y, state.ball.x, state.ball.y);
+      if (helpDist < STEAL_REACH - 0.4 && !onBall) {
+        const helpSteal =
+          (0.32 + (a.defense - 70) / 160) * tuning.aiSpeed;
+        if (Math.random() < dt * helpSteal && Math.random() < 0.28) {
+          state.ball.ownerId = a.id;
+          state.campTimer = 0;
+          resetShotClock(state);
+          markPossession(state, now);
+          state.message = `${a.lastName} helps!`;
+          state.messageUntil = now + 1000;
+          burstFx(state, a.x, a.y, "#34d399", 14);
+          burstText(state, a.x, a.y - 3, "STEAL", "#34d399");
+          triggerDefenseCallout(state, now, "steal");
+        }
+      }
+      applySpacingSteer(state, a, dt);
+      return;
+    }
+
+    // Close enough: plant and shade. Don't keep charging into the handler.
+    // (Beaten on-ball defenders still chase — skip the plant.)
+    if (!blownBy && !onBall && myManDist <= holdDist + 0.35) {
+      const closingOnMan =
+        (assignment.x - a.x) * a.vx + (assignment.y - a.y) * a.vy;
+      // Kill velocity aimed at the ball handler (stops shove + foot shuffle).
+      if (closingOnMan > 0) {
+        const mdx = assignment.x - a.x;
+        const mdy = assignment.y - a.y;
+        const md = Math.hypot(mdx, mdy) || 1;
+        const into = closingOnMan / md;
+        a.vx -= (mdx / md) * into * 0.85;
+        a.vy -= (mdy / md) * into * 0.85;
+      }
+      // Soft lateral slide only — no full accel into the chest.
+      if (gapToSpot > 0.55) {
+        steerTo(a, spot.x, spot.y, dt, spd * (idleHandler ? 1.6 : 2.4));
+      } else {
+        a.vx *= 0.72;
+        a.vy *= 0.72;
+      }
+      // Tiny outward nudge so separation doesn't pin-walk forever.
+      if (myManDist < holdDist - 0.15) {
+        const ox = a.x - assignment.x;
+        const oy = a.y - assignment.y;
+        const om = Math.hypot(ox, oy) || 1;
+        a.vx += (ox / om) * 10 * dt;
+        a.vy += (oy / om) * 10 * dt;
+      }
+    } else if (!blownBy && onBall && myManDist <= holdDist + 0.35) {
+      if (gapToSpot > 0.55) {
+        steerTo(a, spot.x, spot.y, dt, spd * (idleHandler ? 1.8 : 2.8));
+      } else {
+        a.vx *= 0.7;
+        a.vy *= 0.7;
+      }
+    } else {
+      const defAccel = blownBy
+        ? spd * 10.2
+        : onBall
+          ? spd * (ballToRim < 20 ? 7.4 : 6.2)
+          : help.needed
+            ? spd * 7.2
+            : spd * 6.4;
+      steerTo(a, spot.x, spot.y, dt, defAccel);
+    }
+
+    // Steals in the half court — idle / camping handlers get stripped.
     const pressure = defensePressure(state, ballOwner);
     const myDist = dist(a.x, a.y, state.ball.x, state.ball.y);
     const camp = ballOwner.side === "you" ? state.campTimer : 0;
     const stealReach =
-      (onBall ? STEAL_REACH - 0.15 : STEAL_REACH - 0.45) + (camp > 2 ? 0.25 : 0);
-    if (onBall && myDist < stealReach && !blownBy) {
-      const baseRate = 0.16;
+      (onBall ? STEAL_REACH : STEAL_REACH - 0.25) +
+      (camp > 1.5 ? 0.25 : 0) +
+      (idleHandler ? 0.2 : 0);
+    const canStrip =
+      myDist < stealReach &&
+      !blownBy &&
+      (onBall || (idleHandler && myDist < STEAL_REACH - 0.5));
+    if (canStrip) {
+      const idleBoost = idleHandler ? 0.85 + Math.min(1.1, camp * 0.45) : 0;
+      const baseRate = onBall ? 0.55 : 0.22;
       const stealRate =
-        (baseRate + Math.min(1.2, camp * 0.35) + (camping ? 0.4 : 0)) *
+        (baseRate +
+          Math.min(1.4, camp * 0.4) +
+          (camping ? 0.55 : 0) +
+          idleBoost +
+          (a.defense - 70) / 140) *
         tuning.aiSpeed;
       if (Math.random() < dt * stealRate) {
         const chance = clamp(
-          (a.defense - ballOwner.pass) / 140 +
-            0.08 +
-            pressure.veryClose * 0.05 +
-            Math.min(0.4, camp * 0.12),
-          0.08,
-          camp > 2.8 ? 0.7 : 0.38,
+          0.28 +
+            (a.defense - ballOwner.handling) / 95 +
+            pressure.veryClose * 0.08 +
+            Math.min(0.45, camp * 0.14) +
+            (idleHandler ? 0.18 : 0),
+          idleHandler ? 0.22 : 0.16,
+          camp > 2.2 || idleHandler ? 0.82 : 0.58,
         );
         if (Math.random() < chance) {
           state.ball.ownerId = a.id;
@@ -2412,29 +3264,49 @@ function aiThink(
           resetShotClock(state);
           markPossession(state, now);
           state.message =
-            camp > 2 ? `${a.lastName} takes it!` : `${a.lastName} steals!`;
+            camp > 1.8 || idleHandler
+              ? `${a.lastName} takes it!`
+              : `${a.lastName} steals!`;
           state.messageUntil = now + 1000;
           burstFx(state, a.x, a.y, "#34d399", 14);
           burstText(state, a.x, a.y - 3, "STEAL", "#34d399");
+          triggerDefenseCallout(state, now, "steal");
         }
       }
     }
   } else {
-    const spot = offenseSpot(a, null, now, state);
-    steerTo(a, spot.x, spot.y, dt, spd * 4.5);
+    // No live ball owner — jog to a spaced slot and plant.
+    const jamX = clamp(wingLaneX(a.slot), 8, W - 8);
+    const jamY = clamp(a.side === "you" ? HALF + 8 : HALF - 8, 10, H - 10);
+    if (dist(a.x, a.y, jamX, jamY) > 1.5) {
+      steerTo(a, jamX, jamY, dt, spd * 4.2);
+    } else {
+      a.vx = 0;
+      a.vy = 0;
+    }
   }
   applySpacingSteer(state, a, dt);
 }
 
 function handleAction(
   state: GameState,
-  action: "shoot" | "pass" | "steal" | "block" | "rebound",
+  action: "shoot" | "pass" | "steal" | "block" | "rebound" | "contest",
   now: number,
   tuning: ReturnType<typeof difficultyTuning>,
 ) {
   const me =
     state.actors.find((a) => a.id === state.controlId && a.side === "you") ??
     state.actors.find((a) => a.side === "you")!;
+
+  // One control: block while the shot is up, otherwise try a steal.
+  if (action === "contest") {
+    if (state.ball.inAir) {
+      handleAction(state, "block", now, tuning);
+    } else {
+      handleAction(state, "steal", now, tuning);
+    }
+    return;
+  }
 
   if (action === "shoot") {
     if (
@@ -2477,11 +3349,14 @@ function handleAction(
             ? me.shooting * 0.65 + me.finishing * 0.35
             : me.shooting;
       // Elite shooters get a wider green; brick specialists get a thin one.
+      const elitePad = skill >= 90 ? 1.14 : skill >= 84 ? 1.08 : 1;
       const greenWidth = clamp(
-        tuning.greenWidth * (0.72 + (skill - 55) / 90) *
-          (distToRim > 22 ? 0.85 : distToRim > 14 ? 0.95 : 1.08),
+        tuning.greenWidth *
+          (0.72 + (skill - 55) / 90) *
+          (distToRim > 22 ? 0.85 : distToRim > 14 ? 0.95 : 1.08) *
+          elitePad,
         0.05,
-        0.28,
+        0.3,
       );
       state.meter = {
         active: true,
@@ -2528,13 +3403,17 @@ function handleAction(
     if (state.meter.active) return;
     if (state.ball.ownerId?.startsWith("opp-") && !state.ball.inAir) {
       const handler = state.actors.find((a) => a.id === state.ball.ownerId)!;
-      // Measure to the live ball, not just the body — must be next to it.
       const d = dist(me.x, me.y, state.ball.x, state.ball.y);
       if (d < STEAL_REACH) {
+        const handlerIdle = Math.hypot(handler.vx, handler.vy) < 2.5;
         const chance = clamp(
-          (me.defense - handler.pass + 20) / 120 + tuning.stealBonus,
-          0.08,
-          0.62,
+          0.32 +
+            (me.defense - handler.handling) / 95 +
+            tuning.stealBonus +
+            (d < 2.5 ? 0.1 : 0) +
+            (handlerIdle ? 0.16 : 0),
+          0.18,
+          0.84,
         );
         if (Math.random() < chance) {
           state.ball.ownerId = me.id;
@@ -2544,14 +3423,13 @@ function handleAction(
           state.messageUntil = now + 1000;
           burstFx(state, me.x, me.y, "#34d399", 16);
           burstText(state, me.x, me.y - 3, "STEAL", "#34d399");
+          triggerDefenseCallout(state, now, "steal");
         } else {
-          state.message = "Steal missed";
-          state.messageUntil = now + 700;
+          state.message = "Whiff";
+          state.messageUntil = now + 500;
         }
-      } else {
-        state.message = "Get next to the ball";
-        state.messageUntil = now + 600;
       }
+      // Out of reach — silent no-op (no "get closer" nag).
     }
     return;
   }
@@ -2570,6 +3448,15 @@ function handleAction(
   if (action === "block") {
     if (state.meter.active) return;
     if (state.ball.inAir) {
+      // Your green can't be blocked — CPU greens are fair game.
+      if (
+        state.ball.shooterId === state.controlId &&
+        state.ball.timing != null &&
+        state.ball.releaseGreenWidth != null &&
+        meterGrade(state.ball.timing, state.ball.releaseGreenWidth) === "green"
+      ) {
+        return;
+      }
       const d = dist(me.x, me.y, state.ball.x, state.ball.y);
       if (d < BLOCK_REACH) {
         const shooter = state.actors.find((a) => a.id === state.ball.shooterId);
@@ -2578,9 +3465,12 @@ function handleAction(
             ? (shooter.shooting + shooter.finishing) * 0.5
             : 70;
         const chance = clamp(
-          (me.defense - shootSkill + 25) / 130 + tuning.stealBonus * 0.5,
-          0.12,
-          0.65,
+          0.26 +
+            (me.defense - shootSkill) / 110 +
+            tuning.stealBonus * 0.5 +
+            (d < 2.2 ? 0.1 : 0),
+          0.18,
+          0.78,
         );
         if (Math.random() < chance) {
           // Block tips to a live loose ball — camera stays put.
@@ -2598,7 +3488,8 @@ function handleAction(
           state.messageUntil = now + 1100;
           burstFx(state, me.x, me.y, "#60a5fa", 18);
           burstText(state, me.x, me.y - 3, "BLOCK", "#93c5fd");
-        } else if (d < 2.4 && Math.random() < 0.4) {
+          triggerDefenseCallout(state, now, "block");
+        } else if (d < 2.8 && Math.random() < 0.55) {
           state.ball.inAir = false;
           state.ball.loose = true;
           state.ball.ownerId = null;
@@ -2608,17 +3499,13 @@ function handleAction(
           state.message = "Tip!";
           state.messageUntil = now + 700;
           burstFx(state, me.x, me.y, "#fdba74", 10);
+          triggerCallout(state, "DEFLECTED!", now, 1200);
         } else {
-          state.message = "No contest";
-          state.messageUntil = now + 500;
+          state.message = "Whiff";
+          state.messageUntil = now + 450;
         }
-      } else {
-        state.message = "Too far";
-        state.messageUntil = now + 500;
       }
-    } else {
-      state.message = "Wait for the shot";
-      state.messageUntil = now + 500;
+      // Too far — silent.
     }
   }
 }
@@ -2653,8 +3540,41 @@ function nearestContest(state: GameState, shooter: Actor): number {
 }
 
 /**
- * Make odds from release context — open green finishes at the rim are automatic.
- * Uses contest/distance snapped at release so late help doesn't brick a clean look.
+ * CPU release timing — mostly yellow/red. Elite skill earns more greens,
+ * but nothing like the old center-aimed auto-greens.
+ */
+function cpuShotTiming(
+  skill: number,
+  tuning: ReturnType<typeof difficultyTuning>,
+): number {
+  const greenW = Math.min(tuning.greenWidth * 0.9, 0.12);
+  const z = meterZones(greenW);
+  const skillN = clamp((skill - 70) / 30, -1, 1);
+  // ~6–18% green, ~40–55% yellow, rest red — skill nudges up.
+  const greenChance = clamp(0.07 + skillN * 0.08 + tuning.makeBonus * 0.15, 0.04, 0.2);
+  const yellowChance = clamp(0.48 + skillN * 0.1, 0.38, 0.58);
+  const roll = Math.random();
+  if (roll < greenChance) {
+    return z.greenStart + Math.random() * (z.greenEnd - z.greenStart);
+  }
+  if (roll < greenChance + yellowChance) {
+    // Bias toward the outer yellow (harder looks), not hugging green.
+    const left = Math.random() < 0.5;
+    if (left) {
+      return z.yellowStart + Math.random() * Math.max(0.02, z.greenStart - z.yellowStart);
+    }
+    return z.greenEnd + Math.random() * Math.max(0.02, z.yellowEnd - z.greenEnd);
+  }
+  // Red — miss the window.
+  if (Math.random() < 0.5) {
+    return Math.random() * Math.max(0.02, z.yellowStart);
+  }
+  return z.yellowEnd + Math.random() * Math.max(0.02, 1 - z.yellowEnd);
+}
+
+/**
+ * Make odds from release context — distance + timing matter a lot; skill helps.
+ * Human green is always a make. CPU green is strong but not free.
  */
 function shotMakeChance(
   shooter: Actor,
@@ -2662,54 +3582,68 @@ function shotMakeChance(
   contest: number,
   grade: "green" | "yellow" | "red",
   tuning: ReturnType<typeof difficultyTuning>,
+  humanShot: boolean,
 ): number {
   const wideOpen = contest >= 4.2;
   const open = contest >= 3.2;
   const tight = contest < 2.5;
   const atRim = distance <= 9;
   const paint = distance <= 14;
-  const mid = distance < THREE_POINT_DIST;
+  const mid = !atRim && !paint && distance < THREE_POINT_DIST;
+  const three = distance >= THREE_POINT_DIST;
 
-  // Money look: green + wide open + next to the basket → always goes.
-  if (grade === "green" && wideOpen && atRim) return 1;
-  // Green + open layup / short paint — virtually automatic.
-  if (grade === "green" && open && atRim) return 0.99;
-  if (grade === "green" && wideOpen && paint) return 0.97;
-  if (grade === "green" && open && paint) return 0.94;
+  // Your green — money from anywhere. CPU green is good, not automatic.
+  if (grade === "green" && humanShot) return 1;
 
-  // Blend skill by shot type — Shaq finishes, Curry shoots.
   const skill = atRim
     ? shooter.finishing
     : paint
-      ? shooter.finishing * 0.72 + shooter.shooting * 0.28
+      ? shooter.finishing * 0.7 + shooter.shooting * 0.3
       : mid
-        ? shooter.shooting * 0.7 + shooter.finishing * 0.3
+        ? shooter.shooting * 0.75 + shooter.finishing * 0.25
         : shooter.shooting;
+  const skillN = (skill - 70) / 30; // roughly −1…1
+  // CPU finishes a notch colder so they don't outshoot a locked-in human.
+  const cpuHaircut = humanShot ? 0 : three ? 0.08 : mid ? 0.06 : 0.05;
 
-  let make = 0.38 + (skill - 70) / 95 + tuning.makeBonus;
+  let make =
+    (atRim ? 0.7 : paint ? 0.56 : mid ? 0.4 : 0.32) +
+    skillN * (three ? 0.13 : mid ? 0.11 : 0.09) +
+    tuning.makeBonus -
+    cpuHaircut;
 
-  if (grade === "green") make += 0.32;
-  else if (grade === "yellow") make += 0.08;
-  else make -= 0.28;
+  if (grade === "green") make += three ? 0.22 : mid ? 0.26 : 0.3;
+  else if (grade === "yellow") make += three ? 0.02 : 0.05;
+  else make -= three ? 0.3 : mid ? 0.24 : 0.16;
 
-  // Distance falloff (gentler near rim, steeper from deep).
-  if (atRim) make += 0.18 + (shooter.finishing - 70) / 220;
-  else if (paint) make += 0.08;
-  else if (mid) make -= (distance - 14) / 50 + (78 - shooter.shooting) / 180;
-  else make -= 0.14 + (distance - 22) / 36 + (80 - shooter.shooting) / 140;
+  if (atRim) make += 0.12 + (shooter.finishing - 70) / 240;
+  else if (paint) make += 0.05;
+  else if (mid) make -= (distance - 14) / 48;
+  else make -= 0.06 + (distance - THREE_POINT_DIST) / 26;
 
-  // Contest vs defense still bites.
-  if (wideOpen) make += 0.14;
-  else if (open) make += 0.06;
-  else if (tight) make -= tuning.contestPenalty + clamp((2.5 - contest) / 4, 0, 0.2);
-  else make -= tuning.contestPenalty * 0.55;
+  if (wideOpen) make += 0.1;
+  else if (open) make += 0.04;
+  else if (tight) make -= tuning.contestPenalty + clamp((2.5 - contest) / 4, 0, 0.18);
+  else make -= tuning.contestPenalty * 0.5;
 
-  // Poor shooters can't green their way out of deep bricks as easily.
-  const greenFloor = atRim || paint ? 0.78 : clamp(0.55 + (shooter.shooting - 60) / 120, 0.45, 0.82);
-  if (grade === "green" && open) return clamp(make, greenFloor, 0.99);
-  if (grade === "green") return clamp(make, Math.min(0.55, greenFloor - 0.08), 0.96);
-  if (grade === "yellow") return clamp(make, 0.18, 0.78);
-  return clamp(make, 0.03, 0.4);
+  if (grade === "green") {
+    // CPU money looks — high%, still missable when contested / deep.
+    if (three) return clamp(make, 0.48, 0.82);
+    if (mid) return clamp(make, 0.55, 0.88);
+    return clamp(make, 0.7, 0.94);
+  }
+  if (grade === "yellow") {
+    if (three) return clamp(make, 0.1, humanShot ? 0.42 : 0.34);
+    if (mid) return clamp(make, 0.16, humanShot ? 0.55 : 0.44);
+    return clamp(make, 0.28, humanShot ? 0.72 : 0.58);
+  }
+  // Red: deep chucks rarely fall; elite shooters get a tiny bump, not a bailout.
+  if (three) {
+    const eliteBump = skill >= 88 ? 0.04 : skill >= 82 ? 0.02 : 0;
+    return clamp(make, 0.02, (humanShot ? 0.11 : 0.08) + eliteBump);
+  }
+  if (mid) return clamp(make, 0.04, humanShot ? 0.18 : 0.14);
+  return clamp(make, 0.08, humanShot ? 0.32 : 0.26);
 }
 
 function launchShot(state: GameState, shooter: Actor, timing: number) {
@@ -2733,17 +3667,16 @@ function launchShot(state: GameState, shooter: Actor, timing: number) {
   state.ball.vy = (dy / m) * speed;
   state.ball.x = shooter.x;
   state.ball.y = shooter.y;
-  const skill =
-    state.ball.releaseDistance != null && state.ball.releaseDistance <= 14
-      ? shooter.finishing
-      : shooter.shooting;
-  state.ball.releaseGreenWidth =
-    shooter.id === state.controlId && state.meter.greenWidth > 0
+  const human = shooter.id === state.controlId;
+  // Human keeps the live meter window. CPU gets a tighter fixed window.
+  state.ball.releaseGreenWidth = human
+    ? state.meter.greenWidth > 0
       ? state.meter.greenWidth
-      : clamp(0.1 + (skill - 60) / 280, 0.06, 0.22);
+      : 0.14
+    : Math.min(0.11, 0.14 * 0.85); // graded in resolveShot via stored width
   state.meter.active = false;
   // Your shot — brief slow-mo sized for the fixed flight window.
-  if (shooter.id === state.controlId) {
+  if (human) {
     beginSlowMo(state, performance.now(), 1200);
   }
 }
@@ -2787,9 +3720,15 @@ function resolveShot(
     state.ball.releaseGreenWidth ?? state.meter.greenWidth ?? tuning.greenWidth;
   const grade = meterGrade(timing, greenW);
   const perfect = grade === "green";
-  const make = shotMakeChance(shooter, distance, contest, grade, tuning);
-
   const wasYourShot = shooter.id === state.controlId;
+  const make = shotMakeChance(
+    shooter,
+    distance,
+    contest,
+    grade,
+    tuning,
+    wasYourShot,
+  );
   state.ball.inAir = false;
   state.ball.shooterId = null;
   state.ball.targetBasket = null;
@@ -2820,6 +3759,10 @@ function resolveShot(
     resetAfterScore(state, shooter.side, { points, three });
   } else {
     // Rim bounce — live loose ball for a contested rebound. Camera stays.
+    // No score-pulse / banner flash on misses — that flash is make-only.
+    state.scorePulseUntil = 0;
+    state.callout = null;
+    state.lastScorer = null;
     const rimSide = Math.random() < 0.5 ? -1 : 1;
     const scatterX = 25 + rimSide * (2.5 + Math.random() * 7);
     const scatterY =
@@ -2835,8 +3778,6 @@ function resolveShot(
       (basketY < H / 2 ? 1 : -1) * (2 + Math.random() * 4.5) + (Math.random() - 0.5) * 2;
     state.message = perfect ? "Rimmed out!" : "Off the iron";
     state.messageUntil = now + (wasYourShot ? 2200 : 1100);
-    burstFx(state, 25, basketY, "#fbbf24", 12);
-    burstText(state, 25, basketY - 2, "MISS", "#fbbf24");
     if (wasYourShot) beginSlowMo(state, now, 1000);
   }
 }
@@ -2864,6 +3805,12 @@ function stepFx(state: GameState, dt: number) {
 }
 
 function separateActors(actors: Actor[], ballOwnerId: string | null = null) {
+  const owner = ballOwnerId
+    ? actors.find((p) => p.id === ballOwnerId) ?? null
+    : null;
+  const ownerIdle =
+    owner != null && Math.hypot(owner.vx, owner.vy) < 2.6;
+
   for (let pass = 0; pass < 6; pass++) {
     for (let i = 0; i < actors.length; i++) {
       for (let j = i + 1; j < actors.length; j++) {
@@ -2880,15 +3827,15 @@ function separateActors(actors: Actor[], ballOwnerId: string | null = null) {
         if (d >= MIN_SEPARATION) continue;
         const nx = dx / d;
         const ny = dy / d;
-        // Handler keeps a bit of drive; defenders can still body up.
+        // Idle handler shouldn't get walked backward — shove the defender out.
         let pushA = 0.5;
         let pushB = 0.5;
         if (ballOwnerId === a.id) {
-          pushA = 0.35;
-          pushB = 0.65;
+          pushA = ownerIdle ? 0.12 : 0.32;
+          pushB = ownerIdle ? 0.88 : 0.68;
         } else if (ballOwnerId === b.id) {
-          pushA = 0.65;
-          pushB = 0.35;
+          pushA = ownerIdle ? 0.88 : 0.68;
+          pushB = ownerIdle ? 0.12 : 0.32;
         }
         const overlap = MIN_SEPARATION - d;
         a.x = clamp(a.x - nx * overlap * pushA, PLAYER_R + 0.4, W - PLAYER_R - 0.4);
@@ -2899,8 +3846,10 @@ function separateActors(actors: Actor[], ballOwnerId: string | null = null) {
         const relVy = b.vy - a.vy;
         const closing = relVx * nx + relVy * ny;
         if (closing < 0) {
-          const dampA = ballOwnerId === a.id ? 0.32 : 0.55;
-          const dampB = ballOwnerId === b.id ? 0.32 : 0.55;
+          const dampA =
+            ballOwnerId === a.id ? (ownerIdle ? 0.12 : 0.28) : ownerIdle ? 0.72 : 0.55;
+          const dampB =
+            ballOwnerId === b.id ? (ownerIdle ? 0.12 : 0.28) : ownerIdle ? 0.72 : 0.55;
           a.vx += nx * closing * dampA;
           a.vy += ny * closing * dampA;
           b.vx -= nx * closing * dampB;
@@ -3479,7 +4428,7 @@ function drawCourt(
       (state.meter.active && state.ball.ownerId === a.id) ||
       (state.ball.inAir && state.ball.shooterId === a.id) ||
       (now < state.meter.holdUntil && state.ball.shooterId === a.id);
-    const pose: SpritePose = releasing ? "shoot" : speed > 2.2 ? "run" : "idle";
+    const pose: SpritePose = releasing ? "shoot" : speed > 2.8 ? "run" : "idle";
     const handling =
       state.ball.ownerId === a.id && !state.ball.loose && !state.ball.inAir;
     let ballVisual: {
@@ -3573,7 +4522,7 @@ function drawCourt(
     ctx.globalAlpha = 1;
   }
 
-  // Huge make callout — screen-space, ghosted like broadcast / arcade games.
+  // Huge make / D callout — screen-space, ghosted like broadcast / arcade games.
   if (state.callout && now < state.callout.until) {
     const c = state.callout;
     const dur = Math.max(1, c.until - c.startedAt);
@@ -3601,14 +4550,35 @@ function drawCourt(
       u < 0.35 ? Math.sin(now / 18) * (8 * (1 - u / 0.35)) : Math.sin(now / 40) * 1.5;
     const cx = cssW * 0.5 + shake;
     const cy = cssH * 0.42;
-    const fontPx = Math.max(42, Math.min(cssW * 0.14, cssH * 0.16)) * scale;
+    const lines = c.text.split("\n");
+    const lineCount = Math.max(1, lines.length);
+    // Slightly smaller when stacked so long phrases stay in frame.
+    const fontPx =
+      Math.max(36, Math.min(cssW * (lineCount > 1 ? 0.11 : 0.14), cssH * 0.15)) *
+      scale *
+      (lineCount > 1 ? 0.92 : 1);
+    const lineGap = fontPx * 0.92;
+    const startY = cy - ((lineCount - 1) * lineGap) / 2;
+
+    const paintLines = (
+      draw: (line: string, x: number, y: number) => void,
+      ox = 0,
+      oy = 0,
+    ) => {
+      for (let i = 0; i < lineCount; i++) {
+        draw(lines[i]!, cx + ox, startY + i * lineGap + oy);
+      }
+    };
 
     ctx.save();
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.font = `900 italic ${fontPx}px "Arial Black", "Impact", system-ui, sans-serif`;
 
-    // Motion-ghost trail (offset silhouettes behind the white hit).
+    const fill = c.color ?? "#ffffff";
+    const isRed = fill.toLowerCase().includes("f87") || fill === "#f87171";
+
+    // Motion-ghost trail (offset silhouettes behind the hit).
     const ghosts = [
       { dx: -fontPx * 0.14, dy: fontPx * 0.04, a: 0.18 },
       { dx: -fontPx * 0.08, dy: fontPx * 0.02, a: 0.28 },
@@ -3616,8 +4586,8 @@ function drawCourt(
     ];
     for (const g of ghosts) {
       ctx.globalAlpha = alpha * g.a;
-      ctx.fillStyle = "#ffffff";
-      ctx.fillText(c.text, cx + g.dx, cy + g.dy);
+      ctx.fillStyle = fill;
+      paintLines((line, x, y) => ctx.fillText(line, x, y), g.dx, g.dy);
     }
 
     // Soft dark outline so it pops on bright wood.
@@ -3625,16 +4595,20 @@ function drawCourt(
     ctx.strokeStyle = "rgba(0,0,0,0.65)";
     ctx.lineWidth = Math.max(4, fontPx * 0.06);
     ctx.lineJoin = "round";
-    ctx.strokeText(c.text, cx, cy);
+    paintLines((line, x, y) => ctx.strokeText(line, x, y));
 
     ctx.globalAlpha = alpha;
-    ctx.fillStyle = "#ffffff";
-    ctx.fillText(c.text, cx, cy);
+    ctx.fillStyle = fill;
+    paintLines((line, x, y) => ctx.fillText(line, x, y));
 
-    // Hot speck highlight on the lead letter area.
+    // Speck highlight — warm on makes/D, brighter red on violations.
     ctx.globalAlpha = alpha * 0.35;
-    ctx.fillStyle = "#ffedd5";
-    ctx.fillText(c.text, cx - fontPx * 0.015, cy - fontPx * 0.02);
+    ctx.fillStyle = isRed ? "#fecaca" : "#ffedd5";
+    paintLines(
+      (line, x, y) => ctx.fillText(line, x, y),
+      -fontPx * 0.015,
+      -fontPx * 0.02,
+    );
     ctx.restore();
   } else if (state.callout && now >= state.callout.until) {
     state.callout = null;

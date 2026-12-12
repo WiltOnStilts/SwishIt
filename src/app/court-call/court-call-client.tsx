@@ -13,6 +13,7 @@ import {
   FORMAT_LABELS,
   FORMAT_SLOTS,
   filterRosters,
+  playerSkillCard,
   rosterLabel,
   type CourtCallMeta,
   type CourtFormat,
@@ -521,31 +522,56 @@ function PlayerLockPicker({
       {lineup == null ? (
         <p className="mt-3 text-sm text-[var(--muted)]">Loading roster…</p>
       ) : (
-        <ul className="mt-3 space-y-1.5">
+        <ul className="mt-3 space-y-2">
           {slots.map((slot) => {
             const p = lineup[slot];
             if (!p) return null;
             const selected = lockSlot === slot;
+            const skills = playerSkillCard(p);
             return (
               <li key={slot}>
                 <button
                   type="button"
                   onClick={() => onLock(slot)}
-                  className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left text-sm transition ${
+                  className={`flex w-full flex-col gap-1.5 rounded-xl border px-3 py-2.5 text-left text-sm transition ${
                     selected
                       ? "border-[var(--orange)] bg-[var(--orange)]/25 text-[var(--ink)]"
                       : "border-[var(--line)] bg-black/25 text-[var(--ink)] hover:border-[var(--orange)]/50"
                   }`}
                 >
-                  <span>
-                    <span className="font-bold text-[var(--muted)]">{slot}</span>{" "}
-                    {p.playerName}
-                  </span>
-                  {selected ? (
-                    <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-[var(--orange-hot)]">
-                      Locked
+                  <span className="flex w-full items-center justify-between gap-2">
+                    <span>
+                      <span className="font-bold text-[var(--muted)]">{slot}</span>{" "}
+                      {p.playerName}
                     </span>
-                  ) : null}
+                    {selected ? (
+                      <span className="shrink-0 text-[10px] font-bold uppercase tracking-[0.14em] text-[var(--orange-hot)]">
+                        Locked
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] font-semibold tracking-[0.04em] text-[var(--muted)]">
+                    <span>
+                      Shooting{" "}
+                      <span className="text-[var(--orange-hot)]">{skills.shoot}</span>
+                    </span>
+                    <span>
+                      Defense{" "}
+                      <span className="text-[var(--orange-hot)]">
+                        {skills.defense}
+                      </span>
+                    </span>
+                    <span>
+                      Speed{" "}
+                      <span className="text-[var(--orange-hot)]">{skills.speed}</span>
+                    </span>
+                    <span>
+                      Handling{" "}
+                      <span className="text-[var(--orange-hot)]">
+                        {skills.handle}
+                      </span>
+                    </span>
+                  </span>
                 </button>
               </li>
             );

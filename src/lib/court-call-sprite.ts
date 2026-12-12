@@ -1621,11 +1621,11 @@ export function drawCourtCallSprite(
 
   const s = scale;
   const speed = Math.hypot(vx, vy);
-  // Continuous blend — no hard idle/run snap that makes legs pop.
+  // Continuous blend — ignore micro collision jitter so planted feet stay still.
   const strideAmt =
     pose === "shoot"
       ? 0.04
-      : Math.max(0, Math.min(1.15, (speed - 1.0) / 7.5));
+      : Math.max(0, Math.min(1.15, (speed - 2.6) / 7.2));
   const moving = strideAmt > 0.08;
   const cadence = moving ? 0.85 + strideAmt * 0.95 : 0;
   const phase =
