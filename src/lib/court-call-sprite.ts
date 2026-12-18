@@ -2,7 +2,7 @@
 
 import type { FaceDna, FaceExpression } from "@/lib/player-face";
 
-export type SpritePose = "idle" | "run" | "shoot";
+export type SpritePose = "idle" | "run" | "shoot" | "whistle" | "toss";
 
 /** Continuous face morph — lerp these live; never snap discrete expressions. */
 export type FaceLive = {
@@ -39,6 +39,8 @@ export type SpriteDrawOpts = {
   pose: SpritePose;
   /** Live blended face — morphs smoothly between actions. */
   faceLive: FaceLive;
+  /** Player kit or blacktop referee stripes. */
+  outfit?: "player" | "ref";
   /** Stronger rim light / cylinder limbs for the 3D court camera. */
   volumetric?: boolean;
   /**
@@ -1615,15 +1617,17 @@ export function drawCourtCallSprite(
     phaseOffset,
     pose,
     faceLive,
+    outfit = "player",
     volumetric = false,
     ballVisual = null,
   } = opts;
 
   const s = scale;
   const speed = Math.hypot(vx, vy);
+  const armsUp = pose === "shoot" || pose === "whistle" || pose === "toss";
   // Continuous blend — ignore micro collision jitter so planted feet stay still.
   const strideAmt =
-    pose === "shoot"
+    armsUp
       ? 0.04
       : Math.max(0, Math.min(1.15, (speed - 2.6) / 7.2));
   const moving = strideAmt > 0.08;
@@ -1631,7 +1635,7 @@ export function drawCourtCallSprite(
   const phase =
     cadence > 0 ? (now / 1000) * cadence * Math.PI * 2 + phaseOffset : phaseOffset;
   // Slight forward lean into the run — never a hop bounce.
-  const lean = moving && pose !== "shoot" ? Math.min(0.08, strideAmt * 0.07) : 0;
+  const lean = moving && !armsUp ? Math.min(0.08, strideAmt * 0.07) : 0;
 
   // Muscular athletic build, modestly scaled; head slightly cartoon-large.
   const v = volumetric ? 1.05 : 1;
@@ -1695,14 +1699,16 @@ export function drawCourtCallSprite(
 
   let dribbleHandSide: -1 | 1 | null = null;
   let dribbleLimb: LimbPose | null = null;
-  if (pose === "shoot") {
+  if (armsUp) {
     for (const limb of limbs) {
-      const isShootHand = limb.side === 1;
+      const isShootHand = limb.side === 1 || pose === "whistle";
       if (isShootHand) {
+        // Whistle / toss / shoot — arm(s) high.
+        const lift = pose === "toss" ? 1.15 : pose === "whistle" ? 0.95 : 1.05;
         limb.elbowX = limb.shoulderX + fwdX * upperArm * 0.3;
-        limb.elbowY = limb.shoulderY - upperArm * 1.05;
+        limb.elbowY = limb.shoulderY - upperArm * lift;
         limb.handX = limb.elbowX + fwdX * foreArm * 0.45;
-        limb.handY = limb.elbowY - foreArm * 0.95;
+        limb.handY = limb.elbowY - foreArm * (pose === "whistle" ? 0.7 : 0.95);
       } else {
         limb.elbowX = limb.shoulderX + fwdX * upperArm * 0.35;
         limb.elbowY = limb.shoulderY - upperArm * 0.4;
@@ -1763,7 +1769,7 @@ export function drawCourtCallSprite(
   const front = sorted[1]!;
 
   const handModeFor = (side: -1 | 1): "open" | "fist" | "shoot" | "dribble" => {
-    if (pose === "shoot") return "shoot";
+    if (armsUp) return "shoot";
     if (dribbleHandSide === side) return "dribble";
     if (pose === "run" || moving) return "fist";
     return "open";
@@ -2077,6 +2083,28 @@ export function drawCourtCallSprite(
   ctx.quadraticCurveTo(xYaw(-sh * 0.85) + twist * 0.15, ty + torsoH * 0.08, xYaw(-chest * 0.28), ty + torsoH * 0.04);
   ctx.closePath();
   ctx.fill();
+  // Referee zebra stripes on the jersey.
+  if (outfit === "ref") {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(xYaw(-chest * 0.28), ty + torsoH * 0.04);
+    ctx.quadraticCurveTo(yawPivot, ty + torsoH * 0.1, xYaw(chest * 0.28), ty + torsoH * 0.04);
+    ctx.quadraticCurveTo(xYaw(sh * 0.85) + twist * 0.15, ty + torsoH * 0.08, xYaw(sh * 0.92) + twist * 0.2, ty + torsoH * 0.22);
+    ctx.quadraticCurveTo(xYaw(chest * 0.95) + twist * 0.25, ty + torsoH * 0.48, xYaw(waist * 1.05) + twist * 0.4, ty + torsoH * 0.78);
+    ctx.quadraticCurveTo(yawPivot, ty + torsoH * 0.84, xYaw(-waist * 1.05) + twist * 0.4, ty + torsoH * 0.78);
+    ctx.quadraticCurveTo(xYaw(-chest * 0.95) + twist * 0.25, ty + torsoH * 0.48, xYaw(-sh * 0.92) + twist * 0.2, ty + torsoH * 0.22);
+    ctx.quadraticCurveTo(xYaw(-sh * 0.85) + twist * 0.15, ty + torsoH * 0.08, xYaw(-chest * 0.28), ty + torsoH * 0.04);
+    ctx.closePath();
+    ctx.clip();
+    ctx.fillStyle = "rgba(15, 15, 15, 0.92)";
+    const stripeW = torsoW * 0.11;
+    for (let i = -4; i <= 4; i++) {
+      if (i % 2 === 0) continue;
+      const sx0 = xYaw(i * stripeW * 0.55);
+      ctx.fillRect(sx0 - stripeW * 0.35, ty + torsoH * 0.06, stripeW * 0.7, torsoH * 0.72);
+    }
+    ctx.restore();
+  }
   if (volumetric) {
     ctx.fillStyle = "rgba(0,0,0,0.14)";
     ctx.beginPath();
@@ -2253,6 +2281,6 @@ export function drawCourtCallSprite(
   ctx.lineWidth = 4;
   ctx.strokeStyle = "rgba(12,8,6,0.9)";
   ctx.strokeText(lastName, cx, labelY);
-  ctx.fillStyle = labelColor;
+  ctx.fillStyle = outfit === "ref" ? "#fafafa" : labelColor;
   ctx.fillText(lastName, cx, labelY);
 }

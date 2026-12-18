@@ -178,6 +178,42 @@ type ScoreCallout = {
   color?: string;
 };
 
+/** Center-court tip-off mash + toss sequence. */
+type TipOffState = {
+  /** howto → mash → walk (ref) → toss → grab */
+  phase: "howto" | "mash" | "walk" | "toss" | "grab";
+  youId: string;
+  oppId: string;
+  /**
+   * Tug balance 0–1. Starts at 0.5 (both colors meet in the middle).
+   * Yellow owns [0, balance], white owns [balance, 1].
+   */
+  balance: number;
+  cpuNextClickAt: number;
+  howtoUntil: number;
+  winnerId: string | null;
+  tossStartedAt: number;
+  grabAt: number;
+};
+
+/** Near sideline in lane-X — reads as the bottom edge of the horizontal court. */
+const REF_SIDELINE_X = 3.2;
+
+type RefState = {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  faceX: number;
+  faceY: number;
+  dna: FaceDna;
+  faceLive: FaceLive;
+  /** Whistle pose until this timestamp. */
+  whistleUntil: number;
+  /** Tip toss arms-up until this timestamp. */
+  tossUntil: number;
+};
+
 type GameState = {
   actors: Actor[];
   ball: BallState;
@@ -215,6 +251,10 @@ type GameState = {
   possessionReadyAt: number;
   /** Huge on-screen make callout (threes, etc.). */
   callout: ScoreCallout | null;
+  /** Active tip-off contest (null once live play starts). */
+  tipOff: TipOffState | null;
+  /** Sideline referee — follows the ball, tips, and whistles. */
+  ref: RefState;
 };
 
 const W = 50;
@@ -816,6 +856,7 @@ function shotClockViolation(state: GameState, violator: Side, now: number) {
   );
   const hoopY = violator === "you" ? 4 : H - 4;
   burstFx(state, 25, hoopY, "#9ca3af", 12);
+  blowWhistle(state, now, 1100);
   // Same huge arcade callout as steals/blocks — red, not a paint sticker.
   triggerCallout(state, "SHOT CLOCK\nVIOLATION!", now, 1600, "#f87171");
 }
@@ -929,6 +970,22 @@ function burstText(
   });
 }
 
+function makeReferee(): RefState {
+  const dna = faceDnaFromName("Court Referee");
+  return {
+    x: REF_SIDELINE_X,
+    y: HALF,
+    vx: 0,
+    vy: 0,
+    faceX: 0,
+    faceY: -1,
+    dna,
+    faceLive: { ...restingFaceLive(dna.expression) },
+    whistleUntil: 0,
+    tossUntil: 0,
+  };
+}
+
 function createState(
   you: CourtSquad,
   opp: CourtSquad,
@@ -959,8 +1016,8 @@ function createState(
     youScore: 0,
     oppScore: 0,
     controlId: locked.id,
-    message: "Let's ball!",
-    messageUntil: performance.now() + 1600,
+    message: "",
+    messageUntil: 0,
     over: false,
     winner: null,
     meter: {
@@ -971,8 +1028,8 @@ function createState(
       holdUntil: 0,
       greenWidth: 0.14,
     },
-    camX: locked.x,
-    camY: locked.y,
+    camX: 25,
+    camY: H / 2,
     fx: [],
     scorePulseUntil: 0,
     lastScorer: null,
@@ -985,7 +1042,345 @@ function createState(
     quarterBreakUntil: 0,
     possessionReadyAt: performance.now() + POSSESSION_SETTLE_MS,
     callout: null,
+    tipOff: null,
+    ref: makeReferee(),
   };
+}
+
+function blowWhistle(state: GameState, now: number, ms = 900) {
+  state.ref.whistleUntil = Math.max(state.ref.whistleUntil, now + ms);
+}
+
+/**
+ * Place jumpers left/right on the horizontal court.
+ * Screen left/right maps to along-Y (higher Y = screen left), lane-X is up/down.
+ */
+function startTipOffContest(state: GameState, now: number) {
+  const youJumper =
+    state.actors.find((a) => a.id === state.controlId) ??
+    state.actors.find((a) => a.side === "you")!;
+  const oppJumper =
+    state.actors.find(
+      (a) => a.side === "opp" && a.slot === youJumper.slot,
+    ) ?? state.actors.find((a) => a.side === "opp")!;
+
+  for (const a of state.actors) {
+    a.vx = 0;
+    a.vy = 0;
+    const lane = slotLaneX(a.slot);
+    if (a.id === youJumper.id) {
+      // User on the LEFT of the horizontal court.
+      a.x = 25;
+      a.y = HALF + 3.6;
+      a.faceX = 0;
+      a.faceY = -1;
+    } else if (a.id === oppJumper.id) {
+      // CPU on the RIGHT.
+      a.x = 25;
+      a.y = HALF - 3.6;
+      a.faceX = 0;
+      a.faceY = 1;
+    } else if (a.side === "you") {
+      a.x = clamp(8 + (lane / W) * 12, 8, 18);
+      a.y = HALF + 12 + (a.slot === "C" || a.slot === "PF" ? 2 : 0);
+      a.faceX = 0;
+      a.faceY = -1;
+    } else {
+      a.x = clamp(8 + (lane / W) * 12, 8, 18);
+      a.y = HALF - 12 - (a.slot === "C" || a.slot === "PF" ? 2 : 0);
+      a.faceX = 0;
+      a.faceY = 1;
+    }
+  }
+
+  // Ref waits on the near sideline (bottom of screen), not in the tip circle.
+  state.ref.x = REF_SIDELINE_X;
+  state.ref.y = HALF;
+  state.ref.vx = 0;
+  state.ref.vy = 0;
+  state.ref.faceX = 1;
+  state.ref.faceY = 0;
+  state.ref.tossUntil = 0;
+  state.ref.whistleUntil = 0;
+
+  state.ball = {
+    x: 25,
+    y: HALF,
+    vx: 0,
+    vy: 0,
+    ownerId: null,
+    inAir: false,
+    loose: false,
+    shooterId: null,
+    targetBasket: null,
+    timing: null,
+    releaseContest: null,
+    releaseDistance: null,
+    releaseGreenWidth: null,
+    dribbleHand: 1,
+  };
+
+  state.tipOff = {
+    phase: "howto",
+    youId: youJumper.id,
+    oppId: oppJumper.id,
+    balance: 0.5,
+    cpuNextClickAt: now + 2800,
+    howtoUntil: now + 2400,
+    winnerId: null,
+    tossStartedAt: 0,
+    grabAt: 0,
+  };
+  state.message = "";
+  state.messageUntil = 0;
+  state.camX = 25;
+  state.camY = HALF;
+}
+
+function registerTipOffClick(state: GameState, now: number, who: "you" | "cpu") {
+  const tip = state.tipOff;
+  if (!tip || tip.phase !== "mash") return;
+  const step = who === "you" ? 0.055 : 0.045;
+  if (who === "you") tip.balance = Math.min(1, tip.balance + step);
+  else tip.balance = Math.max(0, tip.balance - step);
+
+  if (tip.balance >= 0.98 || tip.balance <= 0.02) {
+    tip.winnerId = tip.balance >= 0.5 ? tip.youId : tip.oppId;
+    tip.phase = "walk";
+    tip.tossStartedAt = now;
+    // Ref starts the walk from the bottom sideline toward the circle.
+    state.ref.x = REF_SIDELINE_X;
+    state.ref.y = HALF;
+    state.ref.faceX = 1;
+    state.ref.faceY = 0;
+    state.ball.ownerId = null;
+    state.ball.inAir = false;
+    state.ball.x = state.ref.x + 1.2;
+    state.ball.y = state.ref.y;
+    const winnerName =
+      state.actors.find((a) => a.id === tip.winnerId)?.lastName ?? "Jump";
+    state.message = `${winnerName} wins the tip!`;
+    state.messageUntil = now + 1600;
+    burstFx(state, 25, HALF, "#fbbf24", 14);
+  }
+}
+
+function stepTipOff(
+  state: GameState,
+  dt: number,
+  now: number,
+  mashClicks: number,
+) {
+  const tip = state.tipOff;
+  if (!tip) return;
+
+  state.camX += (25 - state.camX) * Math.min(1, 5 * dt);
+  state.camY += (HALF - state.camY) * Math.min(1, 5 * dt);
+
+  if (tip.phase === "howto") {
+    // Ball stays with the ref on the sideline during the howto beat.
+    state.ball.x = state.ref.x + 1.1;
+    state.ball.y = state.ref.y;
+    state.ball.inAir = false;
+    state.ball.ownerId = null;
+    if (now >= tip.howtoUntil) {
+      tip.phase = "mash";
+      tip.cpuNextClickAt = now + 300;
+      state.message = "MASH IT!";
+      state.messageUntil = now + 1200;
+    }
+    return;
+  }
+
+  // Apply queued human mashes (one per Space / tap edge).
+  if (tip.phase === "mash") {
+    for (let i = 0; i < mashClicks; i++) registerTipOffClick(state, now, "you");
+  }
+
+  if (tip.phase === "mash") {
+    while (now >= tip.cpuNextClickAt) {
+      registerTipOffClick(state, now, "cpu");
+      tip.cpuNextClickAt += 300;
+      if (tip.phase !== "mash") break;
+    }
+    // Jumpers ready at left/right — light bob on lane (up/down on screen).
+    const youA = state.actors.find((p) => p.id === tip.youId);
+    const oppA = state.actors.find((p) => p.id === tip.oppId);
+    if (youA) {
+      youA.x = 25 + Math.sin(now / 110) * 0.2;
+      youA.y = HALF + 3.6;
+      youA.faceX = 0;
+      youA.faceY = -1;
+      youA.vx = 0;
+      youA.vy = 0;
+    }
+    if (oppA) {
+      oppA.x = 25 + Math.sin(now / 110 + 1.2) * 0.2;
+      oppA.y = HALF - 3.6;
+      oppA.faceX = 0;
+      oppA.faceY = 1;
+      oppA.vx = 0;
+      oppA.vy = 0;
+    }
+    // Ref holds on the bottom sideline; ball tucked with him.
+    state.ref.x = REF_SIDELINE_X;
+    state.ref.y = HALF;
+    state.ball.x = state.ref.x + 1.1;
+    state.ball.y = state.ref.y;
+    state.ball.inAir = false;
+    return;
+  }
+
+  if (tip.phase === "walk") {
+    // Walk from near sideline up to the tip circle (increasing lane X).
+    const targetX = 25;
+    const targetY = HALF;
+    const dx = targetX - state.ref.x;
+    const dy = targetY - state.ref.y;
+    const distR = Math.hypot(dx, dy) || 1;
+    const walkSpd = 14;
+    state.ref.vx = (dx / distR) * walkSpd;
+    state.ref.vy = (dy / distR) * walkSpd;
+    state.ref.x += state.ref.vx * dt;
+    state.ref.y += state.ref.vy * dt;
+    state.ref.faceX = dx / distR;
+    state.ref.faceY = dy / distR;
+    state.ball.x = state.ref.x + 0.8;
+    state.ball.y = state.ref.y;
+    state.ball.inAir = false;
+    if (distR < 1.4) {
+      tip.phase = "toss";
+      tip.tossStartedAt = now;
+      tip.grabAt = now + 1050;
+      state.ref.x = 25;
+      state.ref.y = HALF;
+      state.ref.vx = 0;
+      state.ref.vy = 0;
+      state.ref.tossUntil = now + 950;
+      state.ball.x = 25;
+      state.ball.y = HALF;
+      state.ball.inAir = true;
+      burstFx(state, 25, HALF, "#f8fafc", 10);
+    }
+    return;
+  }
+
+  if (tip.phase === "toss" || tip.phase === "grab") {
+    const u = clamp((now - tip.tossStartedAt) / 1050, 0, 1);
+    const height = Math.sin(u * Math.PI) * 9.5;
+    state.ball.x = 25;
+    state.ball.y = HALF;
+    state.ball.inAir = true;
+    state.ball.vx = 0;
+    state.ball.vy = height; // height side-channel for draw
+
+    const winner = state.actors.find((a) => a.id === tip.winnerId);
+    if (winner) {
+      // Jump toward the ball (lane bob).
+      const leap = Math.sin(clamp((u - 0.4) / 0.55, 0, 1) * Math.PI) * 2.4;
+      winner.x = 25 + leap * 0.15;
+      // Keep left/right station, ease slightly toward center.
+      const homeY = winner.id === tip.youId ? HALF + 3.6 : HALF - 3.6;
+      winner.y = homeY + (HALF - homeY) * clamp((u - 0.35) * 1.4, 0, 0.55);
+      winner.faceX = 0;
+      winner.faceY = winner.id === tip.youId ? -1 : 1;
+    }
+
+    if (now >= tip.grabAt && tip.phase === "toss") {
+      tip.phase = "grab";
+    }
+    if (now >= tip.grabAt + 220) {
+      finishTipOff(state, now);
+    }
+  }
+}
+
+function finishTipOff(state: GameState, now: number) {
+  const tip = state.tipOff;
+  if (!tip?.winnerId) {
+    state.tipOff = null;
+    return;
+  }
+  const winner = state.actors.find((a) => a.id === tip.winnerId);
+  if (!winner) {
+    state.tipOff = null;
+    return;
+  }
+  state.ball.ownerId = winner.id;
+  state.ball.inAir = false;
+  state.ball.loose = false;
+  state.ball.x = winner.x;
+  state.ball.y = winner.y;
+  state.ball.vx = 0;
+  state.ball.vy = 0;
+  state.tipOff = null;
+  resetShotClock(state);
+  markPossession(state, now, 1600);
+  state.message =
+    winner.id === state.controlId ? "You won the tip!" : "They won the tip!";
+  state.messageUntil = now + 1400;
+  burstFx(state, winner.x, winner.y, winner.side === "you" ? "#fb923c" : "#60a5fa", 16);
+}
+
+/**
+ * Ref runs side-to-side along the near sideline (bottom of the horizontal view).
+ * Lane-X stays fixed; along-Y tracks the ball.
+ */
+function stepReferee(state: GameState, dt: number, now: number) {
+  const r = state.ref;
+  if (state.tipOff) {
+    // Walk / toss motion is driven in stepTipOff.
+    if (state.tipOff.phase === "howto" || state.tipOff.phase === "mash") {
+      r.x += (REF_SIDELINE_X - r.x) * Math.min(1, 5 * dt);
+      r.y += (HALF - r.y) * Math.min(1, 5 * dt);
+      r.vx = 0;
+      r.vy = 0;
+      r.faceX = 1;
+      r.faceY = 0;
+    }
+    const rest = restingFaceLive(r.dna.expression);
+    if (now < r.tossUntil) {
+      r.faceLive.open = Math.max(r.faceLive.open, 0.45);
+      r.faceLive.intense = 0.5;
+    } else {
+      lerpFaceLive(r.faceLive, rest, dt, 6);
+    }
+    return;
+  }
+  // Bottom sideline: fixed near-lane X, chase ball along the court (Y).
+  const targetX = REF_SIDELINE_X;
+  const targetY = clamp(state.ball.y, 8, H - 8);
+  const dx = targetX - r.x;
+  const dy = targetY - r.y;
+  r.vx += dx * 10 * dt;
+  r.vy += dy * 11 * dt;
+  r.vx *= 0.84;
+  r.vy *= 0.84;
+  const spd = Math.hypot(r.vx, r.vy);
+  if (spd > 13) {
+    r.vx = (r.vx / spd) * 13;
+    r.vy = (r.vy / spd) * 13;
+  }
+  r.x = clamp(r.x + r.vx * dt, 2.2, 6.5);
+  r.y = clamp(r.y + r.vy * dt, 6, H - 6);
+  if (Math.abs(r.vy) > 1.2) {
+    r.faceX = 0;
+    r.faceY = Math.sign(r.vy) || -1;
+  } else {
+    r.faceX = 1;
+    r.faceY = 0;
+  }
+  const rest = restingFaceLive(r.dna.expression);
+  if (now < r.whistleUntil) {
+    r.faceLive.open = Math.max(r.faceLive.open, 0.75);
+    r.faceLive.intense = Math.max(r.faceLive.intense, 0.95);
+    r.faceLive.brow = -0.6;
+  } else if (now < r.tossUntil) {
+    r.faceLive.open = Math.max(r.faceLive.open, 0.45);
+    r.faceLive.intense = 0.5;
+  } else {
+    lerpFaceLive(r.faceLive, rest, dt, 6);
+  }
 }
 
 function beginSlowMo(state: GameState, now: number, ms: number) {
@@ -1098,6 +1493,11 @@ export function CourtCallGame({
   const [infoOpen, setInfoOpen] = useState(false);
   const [intro, setIntro] = useState(true);
   const introRef = useRef(true);
+  const [tipOffHud, setTipOffHud] = useState<null | {
+    balance: number;
+    phase: TipOffState["phase"];
+  }>(null);
+  const tipMashQueue = useRef(0);
   const infoTitleId = useId();
 
   useEffect(() => {
@@ -1116,6 +1516,8 @@ export function CourtCallGame({
   useEffect(() => {
     setIntro(true);
     introRef.current = true;
+    setTipOffHud(null);
+    tipMashQueue.current = 0;
     const state = createState(you, opp, lockSlot);
     stateRef.current = state;
     setHud({
@@ -1137,10 +1539,19 @@ export function CourtCallGame({
     setIntro(false);
     const state = stateRef.current;
     if (!state) return;
-    state.message = "TIP OFF!";
-    state.messageUntil = performance.now() + 1200;
-    burstFx(state, state.ball.x, state.ball.y, "#fb923c", 24);
-    burstText(state, 25, state.ball.y - 4, "TIP OFF", "#fff7ed");
+    const now = performance.now();
+    tipMashQueue.current = 0;
+    startTipOffContest(state, now);
+    setTipOffHud({
+      balance: 0.5,
+      phase: "howto",
+    });
+  }
+
+  function queueTipMash() {
+    const state = stateRef.current;
+    if (!state?.tipOff || state.tipOff.phase !== "mash") return;
+    tipMashQueue.current += 1;
   }
 
   function queueAction(
@@ -1162,7 +1573,10 @@ export function CourtCallGame({
       }
       keysRef.current.add(k);
       if (e.code === "Space") keysRef.current.add(" ");
-      if (k === " " || e.code === "Space") queueAction("shoot");
+      if (k === " " || e.code === "Space") {
+        if (stateRef.current?.tipOff?.phase === "mash") queueTipMash();
+        else queueAction("shoot");
+      }
       if (k === "k" || k === "e") queueAction("pass");
       // F / G both do context steal-or-block.
       if (k === "g" || k === "f") queueAction("contest");
@@ -1229,18 +1643,25 @@ export function CourtCallGame({
       moveRef.current = { x: -sy, y: -sx };
 
       const tuning = difficultyTuning(difficultyRef.current);
-      if (!introRef.current && !state.over) {
+      if (!introRef.current && !state.over && state.tipOff) {
+        const mash = tipMashQueue.current;
+        tipMashQueue.current = 0;
+        stepTipOff(state, dt, now, mash);
+        actionQueue.current = [];
+      } else if (!introRef.current && !state.over) {
         tickClocks(state, rawDt, now);
         if (now >= state.quarterBreakUntil) {
           stepGame(state, dt, now, moveRef.current, actionQueue.current, tuning);
         }
+        stepReferee(state, dt, now);
         actionQueue.current = [];
       } else {
         actionQueue.current = [];
+        tipMashQueue.current = 0;
       }
 
       if (introRef.current) {
-        // Keep the court alive during tip-off: idle sway + sparkles.
+        // Keep the court alive during jumbotron: idle sway + sparkles.
         for (const a of state.actors) {
           a.x += Math.sin(now / 420 + a.x) * 0.004;
           a.y += Math.cos(now / 500 + a.y) * 0.004;
@@ -1255,14 +1676,24 @@ export function CourtCallGame({
             3,
           );
         }
-        // Frame the whole matchup during intro.
         state.camX += (25 - state.camX) * Math.min(1, 4 * rawDt);
         state.camY += (H / 2 - state.camY) * Math.min(1, 4 * rawDt);
+        stepReferee(state, dt * 0.35, now);
+      } else if (state.tipOff) {
+        // Camera locked in stepTipOff.
       } else if (!state.meter.active) {
         updateCamera(state, dt);
       }
       if (!state.meter.active) stepFx(state, dt);
       drawCourt(canvas, state, now, you, opp, introRef.current);
+      if (state.tipOff) {
+        setTipOffHud({
+          balance: state.tipOff.balance,
+          phase: state.tipOff.phase,
+        });
+      } else {
+        setTipOffHud(null);
+      }
       setHud((prev) => {
         const meterVisible =
           state.meter.active || now < state.meter.holdUntil;
@@ -1370,27 +1801,130 @@ export function CourtCallGame({
         />
 
         {intro ? (
-          <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden px-3 py-4 text-center">
-            <div className="animate-tipoff-fly flex h-full flex-col items-center justify-center gap-4 pb-16">
-              <p className="font-[family-name:var(--font-display)] text-3xl tracking-wide text-[#fff7ed] drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)] sm:text-4xl">
-                <span className="text-[#fb923c]">
-                  {you.year} {you.team.abbreviation}
-                </span>
-                <span className="mx-2 text-[#fdba74]">vs</span>
-                <span className="text-[#60a5fa]">
-                  {opp.year} {opp.team.abbreviation}
-                </span>
-              </p>
-              <p className="font-[family-name:var(--font-display)] text-2xl tracking-wide text-[#fdba74] drop-shadow-[0_2px_3px_rgba(0,0,0,0.9)]">
-                You attack this way
-              </p>
+          <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-end overflow-hidden px-3 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3 sm:justify-center sm:pb-8">
+            <div className="animate-tipoff-fly jumbotron-panel pointer-events-none relative mb-4 w-full max-w-lg overflow-hidden rounded-sm border-[3px] border-[#3f3f46] bg-[#0a0a0c] shadow-[0_0_0_2px_#1a1a1a,0_12px_40px_rgba(0,0,0,0.65)] sm:mb-6">
+              {/* 1980s jumbotron bezel */}
+              <div className="border-b border-[#27272a] bg-gradient-to-b from-[#27272a] to-[#18181b] px-2 py-1.5">
+                <p className="text-center font-[family-name:var(--font-jumbotron)] text-[8px] leading-none tracking-[0.2em] text-[#a1a1aa] sm:text-[9px]">
+                  SWISHIT STADIUM · TIP-OFF
+                </p>
+              </div>
+              <div className="relative bg-[#020617] px-3 py-3 sm:px-4 sm:py-4">
+                <div
+                  className="pointer-events-none absolute inset-0 opacity-[0.12]"
+                  style={{
+                    backgroundImage:
+                      "repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.45) 2px, rgba(0,0,0,0.45) 3px)",
+                  }}
+                />
+                <p className="relative text-center font-[family-name:var(--font-jumbotron)] text-[10px] leading-relaxed text-[#4ade80] sm:text-xs">
+                  <span className="text-[#fbbf24]">
+                    {you.year} {you.team.abbreviation}
+                  </span>
+                  <span className="mx-2 text-[#86efac]">VS</span>
+                  <span className="text-[#93c5fd]">
+                    {opp.year} {opp.team.abbreviation}
+                  </span>
+                </p>
+                <div className="relative mt-3 grid grid-cols-2 gap-3 sm:mt-4 sm:gap-4">
+                  <ul className="space-y-1 border-r border-[#14532d]/60 pr-2 text-left">
+                    {you.slots.map((slot) => {
+                      const p = you.lineup[slot];
+                      if (!p) return null;
+                      const locked = slot === lockSlot;
+                      return (
+                        <li
+                          key={slot}
+                          className={`font-[family-name:var(--font-jumbotron)] text-[7px] leading-tight tracking-wide sm:text-[8px] ${
+                            locked ? "text-[#fde047]" : "text-[#86efac]"
+                          }`}
+                        >
+                          <span className="text-[#4ade80]/70">{slot}</span>{" "}
+                          {lastNameOf(p.playerName).toUpperCase()}
+                          {locked ? " ★" : ""}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <ul className="space-y-1 pl-1 text-left">
+                    {opp.slots.map((slot) => {
+                      const p = opp.lineup[slot];
+                      if (!p) return null;
+                      return (
+                        <li
+                          key={slot}
+                          className="font-[family-name:var(--font-jumbotron)] text-[7px] leading-tight tracking-wide text-[#93c5fd] sm:text-[8px]"
+                        >
+                          <span className="text-[#60a5fa]/70">{slot}</span>{" "}
+                          {lastNameOf(p.playerName).toUpperCase()}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+                <p className="relative mt-3 text-center font-[family-name:var(--font-jumbotron)] text-[7px] text-[#4ade80]/80 sm:text-[8px]">
+                  YOU ATTACK ↑ UP COURT
+                </p>
+              </div>
             </div>
             <button
               type="button"
               onClick={beginTipOff}
-              className="pointer-events-auto absolute bottom-4 left-1/2 z-30 -translate-x-1/2 animate-tipoff-fade rounded-2xl border-2 border-[#fb923c] bg-[#ea580c]/85 px-8 py-3 font-[family-name:var(--font-display)] text-2xl tracking-wide text-[#fff7ed] shadow-[0_0_28px_rgba(249,115,22,0.55)]"
+              className="pointer-events-auto z-30 animate-tipoff-fade rounded-2xl border-2 border-[#fb923c] bg-[#ea580c]/85 px-8 py-3 font-[family-name:var(--font-display)] text-2xl tracking-wide text-[#fff7ed] shadow-[0_0_28px_rgba(249,115,22,0.55)]"
             >
               Let&apos;s ball
+            </button>
+          </div>
+        ) : null}
+
+        {tipOffHud?.phase === "howto" ? (
+          <div className="pointer-events-none absolute inset-x-0 top-[22%] z-30 flex flex-col items-center px-5">
+            <div className="max-w-md rounded-2xl border-2 border-[#fafafa]/30 bg-black/75 px-5 py-4 text-center shadow-[0_0_28px_rgba(0,0,0,0.55)] backdrop-blur-sm">
+              <p className="font-[family-name:var(--font-display)] text-2xl tracking-wide text-[#fde047]">
+                Tip-off
+              </p>
+              <p className="mt-2 text-sm leading-snug text-[#ffedd5]">
+                Press the screen or space key as fast as possible to outlast the
+                CPU!🏀
+              </p>
+            </div>
+          </div>
+        ) : null}
+
+        {tipOffHud?.phase === "mash" ? (
+          <div className="pointer-events-none absolute inset-x-0 top-[18%] z-30 flex flex-col items-center px-4">
+            <p className="mb-2 font-[family-name:var(--font-display)] text-xl tracking-wide text-[#fde047] drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)] sm:text-2xl">
+              TIP OFF — MASH!
+            </p>
+            {/* Tug bar: both meet in the middle; faster clicks expand your color. */}
+            <div className="relative h-5 w-full max-w-md overflow-hidden rounded-sm border-2 border-[#fafafa] bg-[#18181b] shadow-[0_0_20px_rgba(0,0,0,0.55)] sm:h-6">
+              <div
+                className="absolute inset-y-0 left-0 bg-[#facc15] transition-[width] duration-75"
+                style={{ width: `${tipOffHud.balance * 100}%` }}
+              />
+              <div
+                className="absolute inset-y-0 right-0 bg-[#f8fafc] transition-[width] duration-75"
+                style={{ width: `${(1 - tipOffHud.balance) * 100}%` }}
+              />
+              <div className="pointer-events-none absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 bg-black/35" />
+            </div>
+            <p className="mt-1.5 text-[10px] font-bold uppercase tracking-[0.16em] text-[#fdba74]">
+              You (yellow) · CPU (white)
+            </p>
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                queueTipMash();
+              }}
+              className="pointer-events-auto mt-4 flex min-h-14 w-[min(78%,16rem)] flex-col items-center justify-center rounded-2xl border-2 border-[#facc15] bg-black/80 px-5 py-3 shadow-[0_0_28px_rgba(250,204,21,0.4)] backdrop-blur-sm active:scale-[0.98] active:bg-[#facc15]/25"
+            >
+              <span className="font-[family-name:var(--font-display)] text-2xl tracking-wide text-[#fde047]">
+                Jump!
+              </span>
+              <span className="text-[10px] font-bold uppercase tracking-[0.16em] text-[var(--muted)]">
+                {isTouch ? "Tap fast" : "Mash Space"}
+              </span>
             </button>
           </div>
         ) : null}
@@ -1459,7 +1993,7 @@ export function CourtCallGame({
         ) : null}
 
         {/* HUD chips + pads float over the court so the canvas keeps full height. */}
-        {!hud.over && !intro ? (
+        {!hud.over && !intro && !tipOffHud ? (
           <>
             <div className="pointer-events-none absolute left-3 top-[max(2.6rem,calc(env(safe-area-inset-top)+2.2rem))] z-20 flex items-center gap-1 sm:left-4">
               {(["easy", "normal", "hard"] as const).map((level) => (
@@ -4366,7 +4900,7 @@ function drawCourt(
     }
   }
 
-  // Depth-sort players + ball for true 3D occlusion
+  // Depth-sort players + ball + ref for true 3D occlusion
   type DrawItem =
     | { kind: "actor"; a: Actor; p: NonNullable<ReturnType<typeof projectCourt>> }
     | {
@@ -4377,7 +4911,8 @@ function drawCourt(
         lift: number | null;
         gx: number;
         gy: number;
-      };
+      }
+    | { kind: "ref"; p: NonNullable<ReturnType<typeof projectCourt>> };
 
   const items: DrawItem[] = [];
   for (const a of state.actors) {
@@ -4387,13 +4922,33 @@ function drawCourt(
     items.push({ kind: "actor", a, p });
   }
   {
+    const rp = projectCourt(state.ref.x, state.ref.y, cam, cssW, cssH, 0);
+    if (
+      rp &&
+      rp.x >= -80 &&
+      rp.x <= cssW + 80 &&
+      rp.y >= -80 &&
+      rp.y <= cssH + 120
+    ) {
+      items.push({ kind: "ref", p: rp });
+    }
+  }
+  {
     // Possessed ball is drawn inside the handler sprite (hand over ball).
     // Only loose / shot balls are separate depth-sorted props.
     const freeBall = state.ball.loose || state.ball.inAir || !state.ball.ownerId;
     if (freeBall) {
-      const ballH = state.ball.inAir
-        ? shotBallHeight(state.ball)
-        : 0.9;
+      let ballH = 0.9;
+      if (state.tipOff) {
+        if (state.tipOff.phase === "toss" || state.tipOff.phase === "grab") {
+          ballH = Math.max(1.4, state.ball.vy || 1.4);
+        } else {
+          // Held by the ref on the sideline during howto / mash / walk.
+          ballH = 1.6;
+        }
+      } else if (state.ball.inAir) {
+        ballH = shotBallHeight(state.ball);
+      }
       const p = projectCourt(state.ball.x, state.ball.y, cam, cssW, cssH, ballH);
       if (p) {
         // Slightly bigger at the apex so the arc pops.
@@ -4421,6 +4976,38 @@ function drawCourt(
       drawBasketball(ctx, item.p.x, item.p.y, item.r, item.spin);
       continue;
     }
+    if (item.kind === "ref") {
+      const { p } = item;
+      const r = state.ref;
+      const speed = Math.hypot(r.vx, r.vy);
+      let pose: SpritePose = "idle";
+      if (now < r.whistleUntil) pose = "whistle";
+      else if (now < r.tossUntil) pose = "toss";
+      else if (speed > 2.8) pose = "run";
+      drawCourtCallSprite(ctx, {
+        x: p.x,
+        y: p.y,
+        scale: p.scale * 0.92,
+        dna: r.dna,
+        jersey: "#f8fafc",
+        jerseyDark: "#d4d4d8",
+        shorts: "#171717",
+        faceX: r.faceX,
+        faceY: r.faceY,
+        vx: r.vx,
+        vy: r.vy,
+        now,
+        controlled: false,
+        lastName: "REF",
+        labelColor: "#fafafa",
+        phaseOffset: r.dna.seed * 0.0017,
+        pose,
+        faceLive: r.faceLive,
+        outfit: "ref",
+        volumetric: true,
+      });
+      continue;
+    }
     const { a, p } = item;
     const youSide = a.side === "you";
     const speed = Math.hypot(a.vx, a.vy);
@@ -4428,7 +5015,36 @@ function drawCourt(
       (state.meter.active && state.ball.ownerId === a.id) ||
       (state.ball.inAir && state.ball.shooterId === a.id) ||
       (now < state.meter.holdUntil && state.ball.shooterId === a.id);
-    const pose: SpritePose = releasing ? "shoot" : speed > 2.8 ? "run" : "idle";
+    const tipJumper =
+      state.tipOff &&
+      (a.id === state.tipOff.youId || a.id === state.tipOff.oppId);
+    const tipActive =
+      tipJumper &&
+      (state.tipOff!.phase === "howto" ||
+        state.tipOff!.phase === "mash" ||
+        state.tipOff!.phase === "walk");
+    const tipJumping =
+      tipJumper &&
+      (state.tipOff!.phase === "toss" || state.tipOff!.phase === "grab");
+    const pose: SpritePose =
+      releasing || tipJumping
+        ? "shoot"
+        : tipActive
+          ? "toss"
+          : speed > 2.8
+            ? "run"
+            : "idle";
+    // Locked player: slow yellow pulse like the Let's Ball button.
+    const youPulse =
+      a.id === state.controlId
+        ? 0.55 + (Math.sin(now / 520) * 0.5 + 0.5) * 0.45
+        : 1;
+    const youLabel =
+      a.id === state.controlId
+        ? `rgba(250, 204, 21, ${youPulse.toFixed(3)})`
+        : youSide
+          ? "#ffedd5"
+          : "#f8fafc";
     const handling =
       state.ball.ownerId === a.id && !state.ball.loose && !state.ball.inAir;
     let ballVisual: {
@@ -4481,7 +5097,7 @@ function drawCourt(
       now,
       controlled: a.id === state.controlId,
       lastName: a.lastName,
-      labelColor: youSide ? "#ffedd5" : "#f8fafc",
+      labelColor: youLabel,
       phaseOffset: a.dna.seed * 0.0017,
       pose,
       faceLive: a.faceLive,

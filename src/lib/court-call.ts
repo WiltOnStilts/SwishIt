@@ -74,6 +74,7 @@ export const COURT_CALL_STEPS = [
   "Choose a blacktop format: 1v1, 2v2, 3v3, 4v4, or 5v5.",
   "Pick your team and the opponent with search or the year/team arrows — or tip off a random matchup.",
   "Lock one player before tip-off — you control that player the whole game (no mid-game switches).",
+  "After the jumbotron, mash Space (or tap Jump) to win the tip-off against your matchup — yellow vs white on the bar.",
   "Move with the left joystick on phone, or WASD / arrow keys on desktop — directions follow the screen (up = up the court, right = toward your hoop).",
   "Desktop: Space shoot (also inbound / receive), K pass, F or G steal/block, H rebound. Mobile: joystick left, Steal/Block · Board · Shoot · Pass on the right; tap the Inbound / Receive button on baseline plays. You dribble automatically — Board only grabs when you're next to a loose ball.",
   "Shooting uses a timing meter — green always goes in, yellow is okay, red is off. It speeds up when you're guarded or far from the rim, and freezes briefly after you release.",
