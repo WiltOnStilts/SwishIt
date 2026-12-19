@@ -36,8 +36,8 @@ export default function HomeClient() {
             <Image
               src="/swishit-logo.png"
               alt="SwishIt"
-              width={864}
-              height={767}
+              width={845}
+              height={758}
               priority
               className="mx-auto h-auto w-[min(100%,18.5rem)] bg-transparent sm:w-80"
             />
